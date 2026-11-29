@@ -381,6 +381,29 @@ describe('VettrEngine with the OpenSSF malicious-packages index', () => {
     assert.ok(!report.findings.some((f) => f.message.includes('OpenSSF')));
   });
 
+  it('marks an index with a malformed entry invalid and still applies the built-in list', async () => {
+    const skillDir = path.join(tempFixturesDir, 'bad-entry-skill');
+    await copyDir(path.join(tempFixturesDir, 'safe-skill'), skillDir);
+    await fs.writeFile(
+      path.join(skillDir, 'package.json'),
+      JSON.stringify({ name: 'hello-world', version: '1.0.0', dependencies: { 'evil-pkg': '1.0.0', 'event-stream': '3.3.6' } }),
+    );
+    const dbPath = path.join(skillDir, 'bad-entry-db.json');
+    await fs.writeFile(dbPath, JSON.stringify({
+      schema: 1,
+      source: 'ossf/malicious-packages',
+      commit: 'c504f23264a165b3c11afb5c71429bc8bcbf2f49',
+      syncedAt: new Date().toISOString(),
+      advisoryCount: 1,
+      packages: { 'evil-pkg': { ids: null, all: true } },
+    }));
+    const report = await new VettrEngine({ ...config, maliciousPackagesDbPath: dbPath }).vetSkill(skillDir, tools);
+    assert.equal(report.metadata.maliciousPackagesDb?.status, 'invalid');
+    assert.ok(!report.findings.some((f) => f.message === 'Malformed package.json'));
+    assert.ok(report.findings.some((f) => f.message === 'Blocked dependency: event-stream' && f.severity === 'CRITICAL'));
+    assert.equal(report.recommendation, 'BLOCK');
+  });
+
   it('still checks package-lock.json when npm-shrinkwrap.json next to it is not a lockfile', async () => {
     const skillDir = path.join(tempFixturesDir, 'empty-shrinkwrap-skill');
     await copyDir(path.join(tempFixturesDir, 'safe-skill'), skillDir);

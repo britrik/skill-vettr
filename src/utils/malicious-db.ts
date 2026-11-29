@@ -73,8 +73,11 @@ export function osvEventsToRanges(events: OsvEvent[]): string[] | 'all' {
   let introduced: string | undefined;
   for (const event of events) {
     if (event.introduced !== undefined) {
-      introduced = event.introduced;
-    } else if (introduced !== undefined && (event.fixed !== undefined || event.last_affected !== undefined)) {
+      // A repeated introduced keeps the earlier start: the range stays open until a fix.
+      introduced ??= event.introduced;
+    } else if (event.fixed !== undefined || event.last_affected !== undefined) {
+      // A bound with no introduced before it covers everything up to the bound.
+      introduced ??= '0';
       const lower = introduced === '0' ? '' : `>=${introduced} `;
       const upper = event.fixed !== undefined ? `<${event.fixed}` : `<=${event.last_affected}`;
       ranges.push(`${lower}${upper}`);
@@ -131,7 +134,9 @@ function parseOctal(field: Buffer): number {
     return value;
   }
   const text = field.toString('latin1').replace(/\0.*$/s, '').trim();
-  return text === '' ? 0 : parseInt(text, 8);
+  if (text === '') return 0;
+  if (!/^[0-7]+$/.test(text)) throw new Error('Corrupt dataset archive: bad tar header');
+  return parseInt(text, 8);
 }
 
 function parsePax(data: Buffer): Record<string, string> {
@@ -244,6 +249,9 @@ export async function* readTarGz(
       pending = { path: entryPath, size, type, keep };
     }
   }
+  if (pending || skip > 0 || buffer.length + queuedBytes > 0) {
+    throw new Error('Corrupt dataset archive: unexpected end of archive');
+  }
 }
 
 /** Build the npm index from a downloaded ossf/malicious-packages tarball. */
@@ -313,6 +321,34 @@ export async function syncMaliciousPackages(opts: SyncOptions = {}): Promise<Mal
   }
 }
 
+const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+
+function isValidEntry(v: unknown): v is MaliciousPackageEntry {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
+  const e = v as Record<string, unknown>;
+  return (
+    isStringArray(e.ids) && e.ids.length > 0 &&
+    (e.all === undefined || typeof e.all === 'boolean') &&
+    (e.versions === undefined || isStringArray(e.versions)) &&
+    (e.ranges === undefined || isStringArray(e.ranges))
+  );
+}
+
+/** Check the whole file, so a bad entry marks the index invalid instead of throwing mid-scan. */
+function isValidIndex(v: unknown): v is MaliciousPackagesIndex {
+  if (typeof v !== 'object' || v === null) return false;
+  const i = v as Record<string, unknown>;
+  const pkgs = i.packages;
+  return (
+    i.schema === INDEX_SCHEMA &&
+    typeof i.commit === 'string' &&
+    typeof i.syncedAt === 'string' &&
+    typeof i.advisoryCount === 'number' &&
+    typeof pkgs === 'object' && pkgs !== null && !Array.isArray(pkgs) &&
+    Object.values(pkgs).every(isValidEntry)
+  );
+}
+
 let cached: { path: string; mtimeMs: number; size: number; index: MaliciousPackagesIndex } | null = null;
 
 /**
@@ -329,11 +365,11 @@ export async function loadMaliciousPackagesIndex(dbPath: string): Promise<Malici
   if (cached && cached.path === dbPath && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
     return cached.index;
   }
-  const parsed = JSON.parse(await fs.promises.readFile(dbPath, 'utf8')) as Partial<MaliciousPackagesIndex>;
-  if (parsed.schema !== INDEX_SCHEMA || typeof parsed.packages !== 'object' || parsed.packages === null) {
+  const parsed = JSON.parse(await fs.promises.readFile(dbPath, 'utf8')) as unknown;
+  if (!isValidIndex(parsed)) {
     throw new Error('Malicious-packages index has an unsupported format; run /skill:vet-sync');
   }
-  const index = parsed as MaliciousPackagesIndex;
+  const index = parsed;
   cached = { path: dbPath, mtimeMs: stat.mtimeMs, size: stat.size, index };
   return index;
 }

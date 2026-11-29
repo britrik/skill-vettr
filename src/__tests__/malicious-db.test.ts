@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import {
   MaliciousPackagesIndex,
   addAdvisory,
@@ -30,6 +31,14 @@ describe('osvEventsToRanges', () => {
     assert.deepEqual(osvEventsToRanges([{ introduced: '1.2.0' }, { fixed: '1.2.3' }]), ['>=1.2.0 <1.2.3']);
     assert.deepEqual(osvEventsToRanges([{ introduced: '0' }, { last_affected: '2.0.0' }]), ['<=2.0.0']);
     assert.deepEqual(osvEventsToRanges([{ introduced: '3.0.0' }]), ['>=3.0.0']);
+  });
+
+  it('reads a bound with no introduced as starting at 0 and keeps the first of repeated introduced', () => {
+    assert.deepEqual(osvEventsToRanges([{ fixed: '2.0.3' }]), ['<2.0.3']);
+    assert.deepEqual(
+      osvEventsToRanges([{ introduced: '1.0.0' }, { introduced: '2.0.0' }, { fixed: '2.0.3' }]),
+      ['>=1.0.0 <2.0.3'],
+    );
   });
 });
 
@@ -218,6 +227,9 @@ describe('dataset archive', () => {
     const old = JSON.parse(await fs.readFile(dbPath, 'utf8'));
     old.syncedAt = new Date(Date.now() - 25 * 3_600_000).toISOString();
     await fs.writeFile(dbPath, JSON.stringify(old));
+    // Same-length rewrite: move mtime so the loader cache cannot serve the fresh copy.
+    const later = new Date(Date.now() + 60_000);
+    await fs.utimes(dbPath, later, later);
     assert.equal(await refreshMaliciousPackagesIfStale({ dbPath, maxAgeHours: 24, download }), true);
     assert.equal(downloads, 2);
     await fs.writeFile(dbPath, '{broken');
@@ -229,6 +241,24 @@ describe('dataset archive', () => {
     const dbPath = path.join(work, 'bad.json');
     await fs.writeFile(dbPath, JSON.stringify({ schema: 99, packages: {} }));
     await assert.rejects(loadMaliciousPackagesIndex(dbPath), /unsupported format/);
+  });
+
+  it('rejects an index with a malformed package entry', async () => {
+    const dbPath = path.join(work, 'bad-entry.json');
+    const good = { ids: ['MAL-1'], versions: ['1.0.0'] };
+    for (const bad of [{ ids: null, all: true }, { ids: [] }, { ids: ['MAL-2'], versions: '1.0.0' }, { ids: ['MAL-3'], all: 'yes' }]) {
+      await fs.writeFile(dbPath, JSON.stringify(index({ ok: good, 'evil-pkg': bad as never })));
+      await assert.rejects(loadMaliciousPackagesIndex(dbPath), /unsupported format/);
+    }
+  });
+
+  it('rejects a truncated archive instead of indexing part of it', async () => {
+    const raw = zlib.gunzipSync(await fs.readFile(tarball));
+    const cut = raw.indexOf('{not json') + 3;
+    assert.ok(cut > 3);
+    const truncated = path.join(work, 'truncated.tar.gz');
+    await fs.writeFile(truncated, zlib.gzipSync(raw.subarray(0, cut)));
+    await assert.rejects(buildIndexFromTarball(truncated), /unexpected end of archive/);
   });
 });
 
