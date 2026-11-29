@@ -137,6 +137,16 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
     assert.ok(findings.some((x) => x.evidence?.includes('git+https://example.com/x.git')));
   });
 
+  it('checks every spec when a name is listed in several dependency fields', () => {
+    const findings = analyzer.analyze(
+      { devDependencies: { 'event-stream': 'git+https://example.com/es.git' }, optionalDependencies: { 'event-stream': '4.0.1' } },
+      '/test',
+      BASE_CONFIG,
+    );
+    assert.ok(findings.some((x) => x.evidence === 'event-stream@git+https://example.com/es.git'));
+    assert.equal(findings.filter((x) => x.message === 'Blocked dependency: event-stream').length, 1);
+  });
+
   it('checks the optionalDependencies spec that overrides dependencies', () => {
     const findings = analyzer.analyze(
       { dependencies: { hijacked: '1.2.2' }, optionalDependencies: { hijacked: '1.2.3' } },

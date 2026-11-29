@@ -48,15 +48,17 @@ export class DependencyAnalyzer {
     const findings: Finding[] = [];
     const pkgFile = `${skillPath}/package.json`;
 
-    // npm installs optionalDependencies too, and lets them override the same name in dependencies.
-    const deps: Record<string, string> = {
-      ...(packageJson.dependencies ?? {}),
-      ...(packageJson.devDependencies ?? {}),
-      ...(packageJson.optionalDependencies ?? {}),
-    };
+    // Every declared spec is checked: which field wins for a name listed twice depends on how
+    // npm is run (root vs dependency install), so none of them may hide another.
+    const deps: Array<[string, string]> = [];
+    for (const field of [packageJson.dependencies, packageJson.devDependencies, packageJson.optionalDependencies]) {
+      for (const [name, spec] of Object.entries(field ?? {})) {
+        if (!deps.some(([n, s]) => n === name && s === spec)) deps.push([name, spec]);
+      }
+    }
 
     if (maliciousDb) {
-      for (const [name, spec] of Object.entries(deps)) {
+      for (const [name, spec] of deps) {
         if (typeof spec !== 'string') continue;
         const target = resolveNpmAlias(name, spec);
         if (!target) continue;
@@ -71,11 +73,14 @@ export class DependencyAnalyzer {
       ...(config.blockedPackages ?? []),
     ]);
 
-    for (const [name, version] of Object.entries(deps)) {
+    const seenNames = new Set<string>();
+    for (const [name, version] of deps) {
       if (typeof version !== 'string') continue;
+      const firstSpecForName = !seenNames.has(name);
+      seenNames.add(name);
 
       // Known malicious or user-blocked packages
-      if (blockedPackages.has(name)) {
+      if (firstSpecForName && blockedPackages.has(name)) {
         findings.push({
           id: generateFindingId(),
           severity: 'CRITICAL',
@@ -89,7 +94,7 @@ export class DependencyAnalyzer {
 
       // Suspicious prefixes
       for (const prefix of SUSPICIOUS_PREFIXES) {
-        if (name.startsWith(prefix)) {
+        if (firstSpecForName && name.startsWith(prefix)) {
           findings.push({
             id: generateFindingId(),
             severity: 'WARNING',
