@@ -11,10 +11,19 @@ import type { ToolsInterface } from '../types.js';
  * **Validates: Requirements 2.4, 2.5**
  */
 
-// Arbitrary for generating file names that are NOT skill.md (case-insensitive)
+// Arbitrary for generating file names that are NOT skill.md (case-insensitive).
+// readdir never returns '.' or '..', and path.join folds them away, so they are not entry names.
 const nonSkillFileName: fc.Arbitrary<string> = fc
   .string({ minLength: 1, maxLength: 30 })
-  .filter((name) => name.toLowerCase() !== 'skill.md' && name.trim().length > 0 && !name.includes('/') && !name.includes('\0'));
+  .filter(
+    (name) =>
+      name.toLowerCase() !== 'skill.md' &&
+      name.trim().length > 0 &&
+      name !== '.' &&
+      name !== '..' &&
+      !name.includes('/') &&
+      !name.includes('\0'),
+  );
 
 // Arbitrary for generating a flat directory structure (list of file names, no SKILL.md)
 const nonSkillFileList: fc.Arbitrary<string[]> = fc.array(nonSkillFileName, { minLength: 0, maxLength: 20 });
