@@ -127,6 +127,16 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
     assert.equal(f?.evidence, 'innocent@npm:evil-pkg@^2.0.0');
   });
 
+  it('applies the built-in checks to optionalDependencies without a dataset', () => {
+    const findings = analyzer.analyze(
+      { optionalDependencies: { 'event-stream': '*', fork: 'git+https://example.com/x.git' } },
+      '/test',
+      BASE_CONFIG,
+    );
+    assert.equal(findings.find((x) => x.message === 'Blocked dependency: event-stream')?.severity, 'CRITICAL');
+    assert.ok(findings.some((x) => x.evidence?.includes('git+https://example.com/x.git')));
+  });
+
   it('checks the optionalDependencies spec that overrides dependencies', () => {
     const findings = analyzer.analyze(
       { dependencies: { hijacked: '1.2.2' }, optionalDependencies: { hijacked: '1.2.3' } },

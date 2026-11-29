@@ -48,18 +48,15 @@ export class DependencyAnalyzer {
     const findings: Finding[] = [];
     const pkgFile = `${skillPath}/package.json`;
 
+    // npm installs optionalDependencies too, and lets them override the same name in dependencies.
     const deps: Record<string, string> = {
       ...(packageJson.dependencies ?? {}),
       ...(packageJson.devDependencies ?? {}),
+      ...(packageJson.optionalDependencies ?? {}),
     };
 
     if (maliciousDb) {
-      // npm lets optionalDependencies override the same name in dependencies.
-      const declared = {
-        ...deps,
-        ...(packageJson.optionalDependencies ?? {}),
-      };
-      for (const [name, spec] of Object.entries(declared)) {
+      for (const [name, spec] of Object.entries(deps)) {
         if (typeof spec !== 'string') continue;
         const target = resolveNpmAlias(name, spec);
         if (!target) continue;
