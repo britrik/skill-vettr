@@ -58,7 +58,7 @@ The `/skill:vet` command (local path vetting) requires only `node` and no extern
 | Write files | `vet-url`, `vet-clawhub` | A fresh temp directory, deleted after the scan |
 | Write files | `vet-sync` | `~/.openclaw/skill-vettr/malicious-packages-npm.json` (mode 0600) and a temp directory deleted after the sync |
 | Network | `vet-url`, `vet-clawhub` | HTTPS to public hosts only; none for `/skill:vet` |
-| Network | `vet-sync` | HTTPS to `codeload.github.com` only (also before vetting when `maliciousPackagesAutoSync` is on) |
+| Network | `vet-sync` | HTTPS to `codeload.github.com`, following up to 5 redirects to public HTTPS hosts (also before vetting when `maliciousPackagesAutoSync` is on) |
 | Subprocesses | `vet-url`, `vet-clawhub` | `git`, `tar`, `clawhub` via `execFile` (no shell) |
 
 The skill never reads credentials; credential paths such as `~/.ssh` appear in its source only as detection patterns.
