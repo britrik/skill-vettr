@@ -6,7 +6,7 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "test": "node --test dist/__tests__/**/*.test.js"
+    "test": "node --test dist/__tests__/*.test.js"
   },
   "dependencies": {
     "semver": "7.8.5",

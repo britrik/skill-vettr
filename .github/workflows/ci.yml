@@ -20,7 +20,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      # Node 22: the test script passes a glob to `node --test`, which Node 20 does not expand.
       - uses: actions/setup-node@v4
         with:
           node-version: 22
