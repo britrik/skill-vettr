@@ -147,6 +147,29 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
     assert.equal(findings.filter((x) => x.message === 'Blocked dependency: event-stream').length, 1);
   });
 
+  it('ignores a dependencies spec that optionalDependencies replaces', () => {
+    const findings = analyzer.analyze(
+      { dependencies: { hijacked: '1.2.3' }, optionalDependencies: { hijacked: '1.2.2' } },
+      '/test',
+      BASE_CONFIG,
+      db,
+    );
+    assert.ok(!findings.some((x) => x.message.includes('OpenSSF')));
+  });
+
+  it('reports one dataset finding per package, preferring an exact match', () => {
+    const findings = analyzer.analyze(
+      { dependencies: { hijacked: '^1.2.0' }, devDependencies: { hijacked: '1.2.3' } },
+      '/test',
+      BASE_CONFIG,
+      db,
+    );
+    const hits = findings.filter((x) => x.message.includes('OpenSSF'));
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0]?.severity, 'CRITICAL');
+    assert.equal(hits[0]?.evidence, 'hijacked@1.2.3');
+  });
+
   it('checks the optionalDependencies spec that overrides dependencies', () => {
     const findings = analyzer.analyze(
       { dependencies: { hijacked: '1.2.2' }, optionalDependencies: { hijacked: '1.2.3' } },

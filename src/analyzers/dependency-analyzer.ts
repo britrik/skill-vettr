@@ -48,22 +48,35 @@ export class DependencyAnalyzer {
     const findings: Finding[] = [];
     const pkgFile = `${skillPath}/package.json`;
 
-    // Every declared spec is checked: which field wins for a name listed twice depends on how
-    // npm is run (root vs dependency install), so none of them may hide another.
-    const deps: Array<[string, string]> = [];
-    for (const field of [packageJson.dependencies, packageJson.devDependencies, packageJson.optionalDependencies]) {
-      for (const [name, spec] of Object.entries(field ?? {})) {
-        if (!deps.some(([n, s]) => n === name && s === spec)) deps.push([name, spec]);
-      }
+    // Specs npm can install for each name: optionalDependencies replaces the same name in
+    // dependencies, and devDependencies is installed too when the skill is the install root.
+    const specsByName = new Map<string, string[]>();
+    const addSpec = (name: string, spec: unknown) => {
+      if (typeof spec !== 'string') return;
+      const specs = specsByName.get(name) ?? [];
+      if (!specs.includes(spec)) specs.push(spec);
+      specsByName.set(name, specs);
+    };
+    const prod = packageJson.dependencies ?? {};
+    const optional = packageJson.optionalDependencies ?? {};
+    for (const name of new Set([...Object.keys(prod), ...Object.keys(optional)])) {
+      addSpec(name, Object.hasOwn(optional, name) ? optional[name] : prod[name]);
     }
+    for (const [name, spec] of Object.entries(packageJson.devDependencies ?? {})) addSpec(name, spec);
 
     if (maliciousDb) {
-      for (const [name, spec] of deps) {
-        if (typeof spec !== 'string') continue;
-        const target = resolveNpmAlias(name, spec);
-        if (!target) continue;
-        const match = matchDeclaredDependency(maliciousDb, target.name, target.spec);
-        if (match) findings.push(maliciousFinding(match, target.name, `${name}@${spec}`, pkgFile));
+      // One finding per package: the exact match if any spec has one, else the first possible one.
+      for (const [name, specs] of specsByName) {
+        let best: { match: MaliciousMatch; target: string; evidence: string } | undefined;
+        for (const spec of specs) {
+          const target = resolveNpmAlias(name, spec);
+          if (!target) continue;
+          const match = matchDeclaredDependency(maliciousDb, target.name, target.spec);
+          if (match && (!best || (best.match.certainty !== 'exact' && match.certainty === 'exact'))) {
+            best = { match, target: target.name, evidence: `${name}@${spec}` };
+          }
+        }
+        if (best) findings.push(maliciousFinding(best.match, best.target, best.evidence, pkgFile));
       }
     }
 
@@ -73,28 +86,26 @@ export class DependencyAnalyzer {
       ...(config.blockedPackages ?? []),
     ]);
 
-    const seenNames = new Set<string>();
-    for (const [name, version] of deps) {
-      if (typeof version !== 'string') continue;
-      const firstSpecForName = !seenNames.has(name);
-      seenNames.add(name);
+    for (const [name, specs] of specsByName) {
+      const external = specs.find((v) => v.startsWith('git') || v.startsWith('http') || v.includes('github:'));
+      const local = specs.find((v) => v.startsWith('file:'));
 
       // Known malicious or user-blocked packages
-      if (firstSpecForName && blockedPackages.has(name)) {
+      if (blockedPackages.has(name)) {
         findings.push({
           id: generateFindingId(),
           severity: 'CRITICAL',
           category: 'DEPENDENCY_RISK',
           message: `Blocked dependency: ${name}`,
           file: pkgFile,
-          evidence: `${name}@${version}`,
+          evidence: `${name}@${specs[0]}`,
           cwe: 'CWE-829',
         });
       }
 
       // Suspicious prefixes
       for (const prefix of SUSPICIOUS_PREFIXES) {
-        if (firstSpecForName && name.startsWith(prefix)) {
+        if (name.startsWith(prefix)) {
           findings.push({
             id: generateFindingId(),
             severity: 'WARNING',
@@ -107,27 +118,27 @@ export class DependencyAnalyzer {
       }
 
       // Unversioned deps (git/http/github:)
-      if (version.startsWith('git') || version.startsWith('http') || version.includes('github:')) {
+      if (external) {
         findings.push({
           id: generateFindingId(),
           severity: 'WARNING',
           category: 'DEPENDENCY_RISK',
           message: 'External/unversioned dependency — cannot verify integrity',
           file: pkgFile,
-          evidence: `${name}@${truncateEvidence(version, 50)}`,
+          evidence: `${name}@${truncateEvidence(external, 50)}`,
           cwe: 'CWE-829',
         });
       }
 
       // Local file: protocol
-      if (version.startsWith('file:')) {
+      if (local) {
         findings.push({
           id: generateFindingId(),
           severity: 'WARNING',
           category: 'DEPENDENCY_RISK',
           message: 'Local file dependency — verify path safety',
           file: pkgFile,
-          evidence: `${name}@${version}`,
+          evidence: `${name}@${local}`,
         });
       }
     }
