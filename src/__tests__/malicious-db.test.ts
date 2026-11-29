@@ -259,6 +259,11 @@ describe('dataset archive', () => {
     const truncated = path.join(work, 'truncated.tar.gz');
     await fs.writeFile(truncated, zlib.gzipSync(raw.subarray(0, cut)));
     await assert.rejects(buildIndexFromTarball(truncated), /unexpected end of archive/);
+
+    // Cut on the boundary just before that entry's header: whole entries only, but no end marker.
+    const boundary = Math.floor(cut / 512) * 512 - 512;
+    await fs.writeFile(truncated, zlib.gzipSync(raw.subarray(0, boundary)));
+    await assert.rejects(buildIndexFromTarball(truncated), /unexpected end of archive/);
   });
 });
 

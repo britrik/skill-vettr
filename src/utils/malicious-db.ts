@@ -178,6 +178,7 @@ export async function* readTarGz(
   let queued: Buffer[] = [];
   let queuedBytes = 0;
   let need = 0;
+  let sawEndMarker = false;
 
   for await (const chunk of stream as AsyncIterable<Buffer>) {
     total += chunk.length;
@@ -234,7 +235,10 @@ export async function* readTarGz(
       }
       const header = buffer.subarray(0, 512);
       buffer = buffer.subarray(512);
-      if (header.every((b) => b === 0)) continue;
+      if (header.every((b) => b === 0)) {
+        sawEndMarker = true;
+        continue;
+      }
 
       const type = String.fromCharCode(header[156]!) || '0';
       const size = parseOctal(header.subarray(124, 136));
@@ -249,7 +253,8 @@ export async function* readTarGz(
       pending = { path: entryPath, size, type, keep };
     }
   }
-  if (pending || skip > 0 || buffer.length + queuedBytes > 0) {
+  // A stream that stops between entries is as truncated as one that stops inside one.
+  if (!sawEndMarker || pending || skip > 0 || buffer.length + queuedBytes > 0) {
     throw new Error('Corrupt dataset archive: unexpected end of archive');
   }
 }
