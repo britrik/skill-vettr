@@ -40,6 +40,13 @@ describe('osvEventsToRanges', () => {
       ['>=1.0.0 <2.0.3'],
     );
   });
+
+  it('keeps every window when a package is reintroduced after a fix', () => {
+    assert.deepEqual(
+      osvEventsToRanges([{ introduced: '1.0.0' }, { fixed: '1.5.0' }, { introduced: '2.0.0' }, { fixed: '2.1.0' }]),
+      ['>=1.0.0 <1.5.0', '>=2.0.0 <2.1.0'],
+    );
+  });
 });
 
 describe('addAdvisory', () => {
@@ -177,6 +184,8 @@ describe('dataset archive', () => {
 
   it('indexes packages named like Object.prototype members as plain entries', async () => {
     const idx = await buildIndexFromTarball(tarball);
+    assert.equal(Object.getPrototypeOf(idx.packages), null);
+    assert.ok(Object.hasOwn(idx.packages, '__proto__') && Object.hasOwn(idx.packages, 'constructor'));
     assert.equal((({}) as Record<string, unknown>).ids, undefined);
     const roundTripped = { ...idx, packages: JSON.parse(JSON.stringify(idx.packages)) };
     for (const name of ['constructor', '__proto__']) {
