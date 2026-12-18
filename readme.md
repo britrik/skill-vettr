@@ -112,6 +112,7 @@ Add to `~/.openclaw/config.json`:
 | `blockedPackages` | [] | npm package names to block (merged with built-in list) |
 | `typosquatTargets` | [] | Skill names to check for typosquatting similarity |
 | `maliciousPackagesDbPath` | `~/.openclaw/skill-vettr/malicious-packages-npm.json` | Where `/skill:vet-sync` writes the OpenSSF index; `""` turns the check off |
+| `osvOffline` | `false` | Skip OSV.dev lookups (`POST api.osv.dev/v1/querybatch`) and use only the built-in malicious package list. `SKILL_VETTR_OFFLINE=1` does the same. Any `MAL-*` advisory OSV returns for an exact manifest or lockfile version is CRITICAL. Network errors, timeouts and non-2xx responses fall back to the built-in list automatically. |
 | `maliciousPackagesAutoSync` | false | Sync before vetting when the index is missing or older than `maliciousPackagesRefreshHours` |
 | `maliciousPackagesRefreshHours` | `maliciousPatternsRefreshHours` (24) | Index age that triggers an automatic sync |
 | `maliciousPackagesMaxAgeHours` | 168 | Index age at which reports mark the dataset stale |

@@ -49,6 +49,7 @@ const config: VettingConfig = {
   blockedAuthors: [],
   blockedPackages: [],
   typosquatTargets: ['hello-world'],
+  osvOffline: true, // never hit OSV.dev from tests
 };
 
 // Adapter that implements ToolsInterface using Node's fs module

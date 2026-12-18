@@ -1,4 +1,6 @@
 import { Finding, VettingConfig } from '../types.js';
+import semver from 'semver';
+import { OsvCheckResult, OsvQuery } from '../utils/osv-client.js';
 import { generateFindingId, truncateEvidence } from '../utils/sanitise.js';
 import {
   MaliciousMatch,
@@ -31,7 +33,7 @@ interface PackageLock {
 
 // Only packages involved in real, documented supply-chain attacks. Kept alongside the
 // OpenSSF dataset so these are flagged even before the dataset has been synced.
-const KNOWN_MALICIOUS_PACKAGES = new Set([
+export const KNOWN_MALICIOUS_PACKAGES: ReadonlySet<string> = new Set([
   'event-stream',    // 2018: injected flatmap-stream to steal Bitcoin
   'flatmap-stream',  // Payload delivered via event-stream
 ]);
@@ -171,6 +173,16 @@ export class DependencyAnalyzer {
    */
   analyzeLockfile(lockfile: PackageLock, file: string, maliciousDb: MaliciousPackagesIndex): Finding[] {
     const findings: Finding[] = [];
+    for (const { name, version } of this.extractLockfilePackages(lockfile)) {
+      const match = matchExactVersion(maliciousDb, name, version);
+      if (match) findings.push(maliciousFinding(match, name, `${name}@${version}`, file));
+    }
+    return findings;
+  }
+
+  /** Registry-installed name/version pairs pinned in a lockfile (v1, v2 and v3), deduplicated. */
+  extractLockfilePackages(lockfile: PackageLock): OsvQuery[] {
+    const out: OsvQuery[] = [];
     const seen = new Set<string>();
 
     const check = (name: string, version: unknown): void => {
@@ -178,8 +190,7 @@ export class DependencyAnalyzer {
       const key = `${name}@${version}`;
       if (seen.has(key)) return;
       seen.add(key);
-      const match = matchExactVersion(maliciousDb, name, version);
-      if (match) findings.push(maliciousFinding(match, name, key, file));
+      out.push({ name, version });
     };
 
     if (lockfile.packages && typeof lockfile.packages === 'object') {
@@ -208,6 +219,72 @@ export class DependencyAnalyzer {
     };
     walk(lockfile.dependencies, 0);
 
+    return out;
+  }
+
+  /** Name/version pairs from package.json whose spec is an exact version (ranges cannot be looked up). */
+  extractManifestPackages(packageJson: PackageJson): OsvQuery[] {
+    const out: OsvQuery[] = [];
+    const seen = new Set<string>();
+    const groups = [packageJson.dependencies, packageJson.optionalDependencies, packageJson.devDependencies];
+    for (const group of groups) {
+      for (const [name, spec] of Object.entries(group ?? {})) {
+        if (typeof spec !== 'string') continue;
+        const target = resolveNpmAlias(name, spec);
+        const version = target ? semver.valid(target.spec.replace(/^=/, '')) : null;
+        if (!target || !version) continue;
+        const key = `${target.name}@${version}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ name: target.name, version });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Turn an OSV check result into findings. MAL-* advisories are CRITICAL. Other advisories
+   * (CVE/GHSA) are not malware and are reported as INFO only. When the check fell back to the
+   * built-in list, packages on that list are flagged CRITICAL.
+   */
+  osvFindings(result: OsvCheckResult, file: string): Finding[] {
+    const findings: Finding[] = [];
+    for (const hit of result.hits) {
+      const evidence = `${hit.name}@${hit.version}`;
+      if (hit.malIds.length > 0) {
+        const ids = hit.malIds.slice(0, 3).join(', ') + (hit.malIds.length > 3 ? ', ...' : '');
+        findings.push({
+          id: generateFindingId(),
+          severity: 'CRITICAL',
+          category: 'DEPENDENCY_RISK',
+          message: `Known malicious package (OSV ${ids}): ${hit.name}`,
+          file,
+          evidence: truncateEvidence(evidence, 100),
+          cwe: 'CWE-506',
+        });
+      }
+      if (hit.otherIds.length > 0) {
+        findings.push({
+          id: generateFindingId(),
+          severity: 'INFO',
+          category: 'DEPENDENCY_RISK',
+          message: `Package has ${hit.otherIds.length} non-malware OSV advisories: ${hit.name}`,
+          file,
+          evidence: truncateEvidence(`${evidence} (${hit.otherIds.slice(0, 3).join(', ')})`, 100),
+        });
+      }
+    }
+    for (const q of result.fallbackHits) {
+      findings.push({
+        id: generateFindingId(),
+        severity: 'CRITICAL',
+        category: 'DEPENDENCY_RISK',
+        message: `Blocked dependency: ${q.name}`,
+        file,
+        evidence: `${q.name}@${q.version}`,
+        cwe: 'CWE-829',
+      });
+    }
     return findings;
   }
 }
