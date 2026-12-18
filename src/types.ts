@@ -28,6 +28,14 @@ export interface SkillMetadata {
   checksumSha256?: string;
   /** Which OpenSSF malicious-packages dataset the scan used, so results can be reproduced. */
   maliciousPackagesDb?: MaliciousPackagesDbInfo;
+  osv?: OsvScanInfo;
+}
+
+export interface OsvScanInfo {
+  /** 'offline' means the built-in fallback list was used instead of OSV.dev. */
+  source: 'osv' | 'offline';
+  queried: number;
+  reason?: string;
 }
 
 export interface MaliciousPackagesDbInfo {
@@ -86,6 +94,8 @@ export interface VettingConfig {
    * /skill:vet-sync. Unset disables the check.
    */
   maliciousPackagesDbPath?: string;
+  /** Skip OSV.dev lookups and use only the built-in malicious package list. Also set by SKILL_VETTR_OFFLINE=1. */
+  osvOffline?: boolean;
   /** Sync the dataset before vetting when it is missing or older than maliciousPackagesRefreshHours. */
   maliciousPackagesAutoSync?: boolean;
   /** Index age that triggers an automatic sync. Falls back to maliciousPatternsRefreshHours. */

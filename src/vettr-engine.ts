@@ -9,13 +9,15 @@ import {
   Finding,
   FindingCategory,
   MaliciousPackagesDbInfo,
+  OsvScanInfo,
   NetworkCall,
   ToolsInterface,
 } from './types.js';
 import { AstAnalyzer } from './analyzers/ast-analyzer.js';
 import { PatternAnalyzer } from './analyzers/pattern-analyzer.js';
 import { MetadataAnalyzer } from './analyzers/metadata-analyzer.js';
-import { DependencyAnalyzer } from './analyzers/dependency-analyzer.js';
+import { DependencyAnalyzer, KNOWN_MALICIOUS_PACKAGES } from './analyzers/dependency-analyzer.js';
+import { OsvClient, OsvQuery, checkPackagesOnOsv } from './utils/osv-client.js';
 import { CodeFile, RootManifest, TypeAwareAnalyzer } from './analyzers/type-aware-analyzer.js';
 import { sanitisePath, getAllowedRoots, truncateEvidence } from './utils/sanitise.js';
 import { parseVettrignore, isExcluded } from './utils/vettrignore.js';
@@ -53,8 +55,12 @@ export class VettrEngine {
   private dependencyAnalyzer: DependencyAnalyzer;
   private typeAwareAnalyzer: TypeAwareAnalyzer;
 
-  constructor(config: VettingConfig) {
+  private osvClient?: OsvClient;
+
+  /** `osvClient` is injectable so tests never reach the network. */
+  constructor(config: VettingConfig, deps: { osvClient?: OsvClient } = {}) {
     this.config = config;
+    this.osvClient = deps.osvClient;
     this.astAnalyzer = new AstAnalyzer();
     this.patternAnalyzer = new PatternAnalyzer();
     this.metadataAnalyzer = new MetadataAnalyzer();
@@ -114,6 +120,8 @@ export class VettrEngine {
       });
     }
 
+    const osvQueriesByFile = new Map<string, OsvQuery[]>();
+    const pendingLockfiles: { file: string; lock: Record<string, never> }[] = [];
     const codeFiles: CodeFile[] = [];
     const manifests: Record<string, RootManifest> = {};
 
@@ -177,6 +185,10 @@ export class VettrEngine {
           }
           const depFindings = this.dependencyAnalyzer.analyze(pkg, resolvedPath, this.config, maliciousDb);
           findings.push(...depFindings);
+          // Only the real manifest is installed; e.g. example.package.json is not.
+          if (path.basename(file) === 'package.json') {
+            osvQueriesByFile.set(file, this.dependencyAnalyzer.extractManifestPackages(pkg));
+          }
         } catch {
           findings.push({
             id: crypto.randomBytes(8).toString('hex'),
@@ -192,10 +204,13 @@ export class VettrEngine {
       // npm ignores package-lock.json when a valid npm-shrinkwrap.json sits next to it.
       const shadowedLock = path.basename(file) === 'package-lock.json' &&
         activeShrinkwrapDirs.has(path.dirname(file));
-      if (maliciousDb && LOCKFILE_NAMES.has(path.basename(file)) && !shadowedLock) {
+      if (LOCKFILE_NAMES.has(path.basename(file)) && !shadowedLock) {
         try {
           const lock = JSON.parse(content) as Record<string, never>;
-          findings.push(...this.dependencyAnalyzer.analyzeLockfile(lock, file, maliciousDb));
+          if (lock && typeof lock === 'object' && !Array.isArray(lock)) {
+            if (maliciousDb) findings.push(...this.dependencyAnalyzer.analyzeLockfile(lock, file, maliciousDb));
+            pendingLockfiles.push({ file, lock });
+          }
         } catch {
           // A malformed lockfile has nothing to check; npm would refuse it too.
         }
@@ -208,6 +223,14 @@ export class VettrEngine {
         findings.push(...metaFindings);
       }
     }
+
+    // Resolved after the loop so the sibling package.json is known whatever the file order.
+    for (const { file, lock } of pendingLockfiles) {
+      const sibling = manifests[path.dirname(file)] as Parameters<DependencyAnalyzer['extractLockfilePackages']>[1];
+      osvQueriesByFile.set(file, this.dependencyAnalyzer.extractLockfilePackages(lock, sibling));
+    }
+
+    const osvInfo = await this.checkOsv(osvQueriesByFile, findings);
 
     findings.push(...this.typeAwareAnalyzer.analyze({
       rootDir: resolvedPath,
@@ -237,10 +260,36 @@ export class VettrEngine {
         totalLines,
         checksumSha256,
         maliciousPackagesDb: maliciousDbInfo,
+        osv: osvInfo,
       },
       recommendation: this.getRecommendation(riskScore, findings),
       vettedAt: new Date().toISOString(),
       vettrVersion: VERSION,
+    };
+  }
+
+  /** Batch-query OSV for every collected package; falls back to the built-in list offline. */
+  private async checkOsv(queriesByFile: Map<string, OsvQuery[]>, findings: Finding[]): Promise<OsvScanInfo> {
+    const all = [...queriesByFile.values()].flat();
+    const offline = this.config.osvOffline === true || process.env.SKILL_VETTR_OFFLINE === '1';
+    const result = await checkPackagesOnOsv(all, {
+      client: this.osvClient,
+      offline,
+      fallbackNames: KNOWN_MALICIOUS_PACKAGES,
+    });
+    for (const [file, queries] of queriesByFile) {
+      const keys = new Set(queries.map((q) => `${q.name}@${q.version}`));
+      const inFile = (h: OsvQuery) => keys.has(`${h.name}@${h.version}`);
+      findings.push(...this.dependencyAnalyzer.osvFindings({
+        ...result,
+        hits: result.hits.filter(inFile),
+        fallbackHits: result.fallbackHits.filter(inFile),
+      }, file));
+    }
+    return {
+      source: result.source,
+      queried: new Set(all.map((q) => `${q.name}@${q.version}`)).size,
+      ...(result.reason ? { reason: truncateEvidence(result.reason, 200) } : {}),
     };
   }
 
