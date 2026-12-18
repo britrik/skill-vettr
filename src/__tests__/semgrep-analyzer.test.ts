@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
-import { SemgrepAnalyzer } from '../analyzers/semgrep-analyzer.js';
+import { runSemgrep, SemgrepAnalyzer } from '../analyzers/semgrep-analyzer.js';
 
 const source = path.resolve('source', '--example.ts');
 const reader = { async readFile() { return 'const value = 1;'; } };
@@ -91,6 +91,38 @@ it('reports a timeout or nonzero exit without including child diagnostics', asyn
       throw Object.assign(new Error('untrusted child output'), details);
     });
     assert.deepEqual(await analyzer.analyze([source], reader), { info: { status: 'error', reason }, findings: [] });
+  }
+});
+
+it('terminates the scanner and its workers on timeout', { skip: process.platform === 'win32' }, async () => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'vettr-worker-test-'));
+  const previous = process.env.PATH;
+  const worker = path.join(cwd, 'worker');
+  let workerPid: number | undefined;
+  try {
+    await fs.writeFile(path.join(cwd, 'semgrep'), [
+      '#!/bin/sh',
+      '/bin/sleep 10 &',
+      'echo "$!" > worker',
+      'wait',
+    ].join('\n'), { mode: 0o700 });
+    process.env.PATH = cwd;
+    const start = performance.now();
+    await assert.rejects(runSemgrep(cwd, [], 500), { killed: true });
+    assert.ok(performance.now() - start < 5000, 'timeout must not wait for the worker to exit normally');
+    workerPid = Number(await fs.readFile(worker, 'utf8'));
+    assert.ok(Number.isSafeInteger(workerPid) && workerPid > 1);
+    if (process.platform === 'linux') {
+      const stat = await fs.readFile(`/proc/${workerPid}/stat`, 'utf8').catch(() => '');
+      assert.ok(!stat || stat.split(') ')[1]?.startsWith('Z'), 'worker must no longer be running');
+    }
+  } finally {
+    if (workerPid && Number.isSafeInteger(workerPid) && workerPid > 1) {
+      try { process.kill(workerPid, 'SIGKILL'); } catch { /* worker already exited */ }
+    }
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+    await fs.rm(cwd, { recursive: true, force: true });
   }
 });
 

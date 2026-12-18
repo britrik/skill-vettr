@@ -1,9 +1,8 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { Finding, FindingCategory, SemgrepScanInfo, ToolsInterface } from '../types.js';
 import { SEMGREP_RULES } from './semgrep-rules.js';
 
@@ -24,14 +23,12 @@ const RULE_CATEGORIES = new Map<string, FindingCategory>([
 type Scan = { info: SemgrepScanInfo; findings: Finding[] };
 type Run = (cwd: string, args: string[]) => Promise<string>;
 
-const execFileAsync = promisify(execFile);
-
-async function runSemgrep(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('semgrep', args, {
+export function runSemgrep(cwd: string, args: string[], timeoutMs = 30_000): Promise<string> {
+  const processGroup = process.platform !== 'win32';
+  const child = spawn('semgrep', args, {
     cwd,
-    timeout: 30_000,
-    killSignal: 'SIGKILL',
-    maxBuffer: 2_000_000,
+    detached: processGroup,
+    stdio: ['ignore', 'pipe', 'ignore'],
     env: {
       PATH: process.env.PATH,
       ...(process.env.SystemRoot && { SystemRoot: process.env.SystemRoot }),
@@ -41,7 +38,39 @@ async function runSemgrep(cwd: string, args: string[]): Promise<string> {
       SEMGREP_ENABLE_VERSION_CHECK: '0',
     },
   });
-  return stdout;
+  return new Promise((resolve, reject) => {
+    const output: Buffer[] = [];
+    let bytes = 0;
+    let exceeded = false;
+    const stop = () => {
+      if (exceeded) return;
+      exceeded = true;
+      try {
+        if (processGroup && child.pid) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch {
+        // The child may have already exited.
+      }
+      child.stdout.destroy();
+    };
+    const timer = setTimeout(stop, timeoutMs);
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (exceeded) return;
+      bytes += chunk.length;
+      if (bytes > 2_000_000) stop();
+      else output.push(chunk);
+    });
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      if (exceeded) reject(Object.assign(new Error('Semgrep scan limit exceeded'), { killed: true }));
+      else if (code !== 0) reject(new Error('Semgrep scan failed'));
+      else resolve(Buffer.concat(output).toString('utf8'));
+    });
+  });
 }
 
 function failure(status: 'error' | 'unavailable', reason: string): Scan {
