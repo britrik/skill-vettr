@@ -77,7 +77,15 @@ export class DependencyAnalyzer {
     ]);
 
     for (const [name, specs] of specsByName) {
-      const external = specs.find((v) => /^https?:/i.test(v) || /^(?:git|git\+\w+|github|gitlab|bitbucket|gist):/i.test(v) || v.includes('github:'));
+      const external = specs.find(
+        (v) =>
+          /^https?:/i.test(v) ||
+          /^(?:git|git\+\w+|github|gitlab|bitbucket|gist):/i.test(v) ||
+          v.includes('github:') ||
+          // SCP-style Git SSH specs like git@github.com:owner/repo.git. Dist-tags such as
+          // "git-next" carry no userinfo and no colon, so they stay unflagged.
+          /^[\w.-]+@[\w.-]+:\S/.test(v),
+      );
       const local = specs.find((v) => v.startsWith('file:'));
 
       // Known malicious or user-blocked packages
@@ -302,9 +310,16 @@ function collectManifestSpecs(packageJson: PackageJson): Map<string, string[]> {
 function isDirectSpec(_name: string, spec: string): boolean {
   if (spec.startsWith('npm:')) return false;
   return (
+    // npm also accepts single-slash URL forms (https:/host/path), which it normalizes.
     /^https?:\/\//i.test(spec) ||
+    /^https?:\/[^/]/i.test(spec) ||
     /^(?:file|link|git|git\+\w+|github|gitlab|bitbucket|gist|workspace):/i.test(spec) ||
+    // SCP-style Git SSH specs like git@github.com:owner/repo.git.
+    /^[\w.-]+@[\w.-]+:\S/.test(spec) ||
     /^(?:\.{1,2}(?:\/|$)|~\/|\/)/.test(spec) ||
+    // Nested relative local paths npm resolves from the manifest directory. The owner/repo
+    // shorthand below only matches a single slash, so deeper paths are local tarballs/folders.
+    /^(?:[\w.-]+\/){2,}[\w.~-]+$/.test(spec) ||
     /^[\w.-]+\/[\w.-]+(?:#.*)?$/.test(spec)
   );
 }
@@ -312,8 +327,9 @@ function isDirectSpec(_name: string, spec: string): boolean {
 /** A declared URL spec only excludes the lockfile entry when that URL is what was resolved (overrides can replace it). */
 function isDeclaredDirect(spec: string | undefined, resolved: unknown): boolean {
   if (spec === undefined) return false;
-  if (!/^https?:\/\//i.test(spec) || typeof resolved !== 'string') return true;
-  const strip = (u: string) => u.replace(/#.*$/, '');
+  if (!/^https?:\//i.test(spec) || typeof resolved !== 'string') return true;
+  // npm normalizes single-slash URL specs (https:/host/path) to the standard form before resolving.
+  const strip = (u: string) => u.replace(/^(https?):\/(?!\/)/i, '$1://').replace(/#.*$/, '');
   return strip(resolved) === strip(spec);
 }
 

@@ -240,4 +240,68 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
     const findings = analyzer.analyzeLockfile(lock, '/test/package-lock.json', db);
     assert.deepEqual(findings.map((f) => f.evidence).sort(), ['evil-pkg@0.0.1', 'hijacked@1.2.3']);
   });
+
+  it('flags SCP-style Git SSH specs as external dependencies', () => {
+    const findings = analyzer.analyze(
+      { dependencies: { widget: 'git@github.com:owner/widget.git' } },
+      '/test',
+      BASE_CONFIG,
+    );
+    assert.ok(findings.some((f) => f.message.includes('unversioned') && f.evidence === 'widget@git@github.com:owner/widget.git'));
+  });
+
+  it('keeps registry dist-tags like git-next unflagged', () => {
+    const findings = analyzer.analyze({ dependencies: { widget: 'git-next' } }, '/test', BASE_CONFIG);
+    assert.ok(!findings.some((f) => f.message.includes('unversioned')));
+    assert.ok(!findings.some((f) => f.message.includes('Local file')));
+  });
+
+  it('skips OpenSSF matching for nested relative tarballs, SCP-style and single-slash URL specs', () => {
+    const findings = analyzer.analyze(
+      {
+        dependencies: {
+          'evil-pkg': 'vendor/patched/evil-pkg-0.0.1.tgz',
+          hijacked: 'git@github.com:me/hijacked.git',
+          other: 'https:/example.com/other-1.0.0.tgz',
+        },
+      },
+      '/test',
+      BASE_CONFIG,
+      db,
+    );
+    assert.ok(!findings.some((x) => x.message.includes('OpenSSF')));
+  });
+
+  it('treats single-slash https specs as direct in the lockfile extraction', () => {
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'skill', dependencies: { widget: 'https:/example.com/widget-1.0.0.tgz' } },
+        'node_modules/widget': { version: '1.0.0', resolved: 'https://example.com/widget-1.0.0.tgz' },
+      },
+    };
+    assert.deepEqual(analyzer.extractLockfilePackages(lock), []);
+  });
+
+  it('excludes lockfile entries declared as nested relative tarball specs', () => {
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        'node_modules/widget': { version: '1.0.0', resolved: 'https://registry.example.com/widget/-/widget-1.0.0.tgz' },
+      },
+    };
+    const sibling = { dependencies: { widget: 'vendor/patched/widget-1.0.0.tgz' } };
+    assert.deepEqual(analyzer.extractLockfilePackages(lock, sibling), []);
+  });
+
+  it('still checks registry deps when a sibling declares nested tarballs for other names', () => {
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        'node_modules/hijacked': { version: '1.2.3' },
+      },
+    };
+    const sibling = { dependencies: { widget: 'vendor/patched/widget-1.0.0.tgz', hijacked: '1.2.3' } };
+    assert.deepEqual(analyzer.extractLockfilePackages(lock, sibling), [{ name: 'hijacked', version: '1.2.3' }]);
+  });
 });
