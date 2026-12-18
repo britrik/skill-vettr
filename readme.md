@@ -20,7 +20,7 @@ skill-vettr scans a skill's source code, dependencies, and metadata for security
 - **tree-sitter AST parsing** for structural code analysis (eval, exec, spawn, dynamic require, prototype pollution, etc.)
 - **Type-aware rules** ([ts-morph](https://github.com/dsherret/ts-morph), one in-memory project per scan): untrusted input reaching child processes, filesystem writes or network requests, and imports that don't resolve or aren't declared in `package.json`
 - **Regex patterns** for things AST can't detect (prompt injection, homoglyph attacks, encoded function names)
-- **Dependency analysis** for known malicious packages (the [OpenSSF malicious-packages](https://github.com/ossf/malicious-packages) dataset plus a built-in list), suspicious prefixes, lifecycle scripts
+- **Dependency analysis** for known malicious packages (the [OpenSSF malicious-packages](https://github.com/ossf/malicious-packages) dataset), vulnerabilities (optional CVE Lite), suspicious prefixes, and lifecycle scripts
 - **Metadata analysis** for typosquatting (Levenshtein distance), dangerous permissions, blocked authors
 
 ## What It Doesn't Do
@@ -31,7 +31,7 @@ This is a heuristic scanner. It has inherent limitations:
 - AST queries can be evaded by sufficiently motivated attackers (e.g., multi-stage string construction)
 - Only scans JS/TS code files — binary payloads, images, and other non-text files are skipped
 - Does not sandbox or execute the target skill
-- The OpenSSF dataset only covers packages someone has reported, and is only as fresh as your last `/skill:vet-sync`; until the first sync, only the small built-in list is checked
+- The local OpenSSF dataset only covers packages someone has reported, and is only as fresh as your last `/skill:vet-sync`. Before the first sync, malware advisories are checked only when the independent OSV.dev lookup is enabled and available.
 - Malicious-package matching covers npm `MAL-` advisories, not ordinary vulnerabilities (CVE/GHSA)
 
 For high-security environments, combine with sandboxing and manual review.
@@ -79,7 +79,21 @@ Each scan checks `dependencies`, `devDependencies` and `optionalDependencies` in
 - **CRITICAL**: the package is malicious in every version, or the declared or locked version is listed as malicious.
 - **WARNING**: a declared range (or a dist-tag such as `latest`) can resolve to a listed malicious version.
 
-Every report records which dataset it used (`metadata.maliciousPackagesDb`: the upstream commit, sync time, advisory count, and whether it is older than `maliciousPackagesMaxAgeHours`), so a result can be reproduced against the same dataset. The built-in list (`event-stream`, `flatmap-stream`) is still checked, with or without the dataset.
+Every report records which dataset it used (`metadata.maliciousPackagesDb`: the upstream commit, sync time, advisory count, and whether it is older than `maliciousPackagesMaxAgeHours`), so a result can be reproduced against the same dataset. Vettr no longer blocks package names from a built-in list. Sync the OpenSSF index for offline malware detection, or add names to `blockedPackages` to block them regardless of version.
+
+## Offline dependency vulnerability scanning
+
+Install the [OWASP CVE Lite CLI](https://github.com/OWASP/cve-lite-cli) separately and put its `cve-lite` executable on OpenClaw's trusted `PATH`. Vettr was tested with `npm install -g cve-lite-cli@1.49.0` (the CLI requires Node 22.13+ in the 22.x line or Node 23.4+). Sync an advisory snapshot to a trusted location outside any scanned skill:
+
+```bash
+cve-lite advisories sync --output /absolute/path/to/advisories.db
+```
+
+Set `"cveLiteDbPath": "/absolute/path/to/advisories.db"` in the `skill-vettr` config. Refresh the snapshot periodically with the same command; Vettr never downloads or updates it during a scan. The report records coverage, the CLI version and the advisory database SHA-256. An unavailable, failed or partial scan does not mean the skill has no vulnerabilities.
+
+The scanner uses npm lockfiles, `pnpm-lock.yaml`, `yarn.lock` and text `bun.lock`, or falls back to exact dependency versions in `package.json` when no lockfile is present. Manifest ranges are not resolved online and are reported as incomplete coverage. Findings identify direct or transitive packages and include remediation guidance; Vettr does not run fixes or install dependencies. Critical vulnerabilities block installation, high/medium/unknown are warnings, and low are informational. Warnings and informational findings contribute to the usual risk score.
+
+OpenSSF `MAL-*` findings stay separate. To keep both checks offline, sync the OpenSSF index separately with `/skill:vet-sync`, leave `maliciousPackagesAutoSync` off, and set `osvOffline` to true.
 
 ## Configuration
 
@@ -109,10 +123,11 @@ Add to `~/.openclaw/config.json`:
 | `maxNetworkCalls` | 5 | Excess network calls beyond this add to risk score |
 | `allowedHosts` | (see above) | Hostnames that are allowed for network calls |
 | `blockedAuthors` | [] | Author names to block outright |
-| `blockedPackages` | [] | npm package names to block (merged with built-in list) |
+| `blockedPackages` | [] | npm package names to block regardless of version |
 | `typosquatTargets` | [] | Skill names to check for typosquatting similarity |
 | `maliciousPackagesDbPath` | `~/.openclaw/skill-vettr/malicious-packages-npm.json` | Where `/skill:vet-sync` writes the OpenSSF index; `""` turns the check off |
-| `osvOffline` | `false` | Skip OSV.dev lookups (`POST api.osv.dev/v1/querybatch`) and use only the built-in malicious package list. `SKILL_VETTR_OFFLINE=1` does the same. Any `MAL-*` advisory OSV returns for an exact manifest or lockfile version is CRITICAL. Network errors, timeouts and non-2xx responses fall back to the built-in list automatically. |
+| `osvOffline` | `false` | Skip OSV.dev batch lookups; `SKILL_VETTR_OFFLINE=1` does the same. Online `MAL-*` hits are CRITICAL. Basic non-malware OSV notices are used only when CVE Lite is not configured. |
+| `cveLiteDbPath` | unset | Absolute path to the synced CVE Lite advisory database; enables the offline vulnerability scan |
 | `maliciousPackagesAutoSync` | false | Sync before vetting when the index is missing or older than `maliciousPackagesRefreshHours` |
 | `maliciousPackagesRefreshHours` | `maliciousPatternsRefreshHours` (24) | Index age that triggers an automatic sync |
 | `maliciousPackagesMaxAgeHours` | 168 | Index age at which reports mark the dataset stale |

@@ -135,6 +135,10 @@ To allow vetting paths under the current working directory, set `allowCwd: true`
 | `maliciousPackagesAutoSync` | false | Sync before vetting when the index is missing or older than `maliciousPackagesRefreshHours` (24) |
 | `maliciousPackagesMaxAgeHours` | 168 | Reports mark the dataset stale after this many hours |
 
+### Offline dependency vulnerability scanning
+
+Install OWASP CVE Lite CLI 1.49.0 separately on OpenClaw's trusted `PATH`. Run `cve-lite advisories sync --output /absolute/path/to/advisories.db` and set `"cveLiteDbPath": "/absolute/path/to/advisories.db"` in the `skill-vettr` config. Vetting scans lockfiles or pinned manifest versions against that snapshot without contacting the registry. CVE Lite findings identify direct and transitive vulnerabilities and suggest fixes without applying them. They are separate from OpenSSF malicious-package findings; set `osvOffline` to true to disable the independent OSV.dev lookup as well.
+
 ### Type-aware analysis limits
 
 `typeAwareMaxFiles` (default 200) and `typeAwareMaxBytes` (default 2000000) cap the code loaded into the in-memory ts-morph project. Above either, the type-aware rules are skipped and the report gets one INFO finding saying so.

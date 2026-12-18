@@ -12,6 +12,7 @@ const ALLOWED_COMMANDS = new Set([
   'git',
   'tar',
   'clawhub',
+  'cve-lite',
 ]);
 
 const COMMAND_TIMEOUTS: Record<string, number> = {
@@ -23,7 +24,7 @@ const COMMAND_TIMEOUTS: Record<string, number> = {
 export async function execSafe(
   command: string,
   args: string[],
-  opts: { cwd?: string; timeout?: number; env?: Record<string, string> } = {},
+  opts: { cwd?: string; timeout?: number; env?: Record<string, string>; acceptedExitCodes?: number[] } = {},
 ): Promise<ExecResult> {
   if (!ALLOWED_COMMANDS.has(command)) {
     throw new Error(`Command "${command}" is not permitted`);
@@ -64,7 +65,11 @@ export async function execSafe(
       stderr: result.stderr?.toString() ?? '',
     };
   } catch (err) {
+    const failure = err as Error & { code?: string | number; stdout?: string; stderr?: string };
+    if (typeof failure.code === 'number' && opts.acceptedExitCodes?.includes(failure.code)) {
+      return { stdout: failure.stdout ?? '', stderr: failure.stderr ?? '' };
+    }
     const message = err instanceof Error ? err.message : 'Unknown error';
-    throw new Error(`Command "${command}" failed: ${message}`);
+    throw new Error(`Command "${command}" failed: ${message}`, { cause: err });
   }
 }
