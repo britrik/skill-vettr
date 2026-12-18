@@ -15,6 +15,7 @@ import {
 } from './types.js';
 import { AstAnalyzer } from './analyzers/ast-analyzer.js';
 import { PatternAnalyzer } from './analyzers/pattern-analyzer.js';
+import { SemgrepAnalyzer } from './analyzers/semgrep-analyzer.js';
 import { MetadataAnalyzer } from './analyzers/metadata-analyzer.js';
 import { DependencyAnalyzer, KNOWN_MALICIOUS_PACKAGES } from './analyzers/dependency-analyzer.js';
 import { OsvClient, OsvQuery, checkPackagesOnOsv } from './utils/osv-client.js';
@@ -54,11 +55,11 @@ export class VettrEngine {
   private metadataAnalyzer: MetadataAnalyzer;
   private dependencyAnalyzer: DependencyAnalyzer;
   private typeAwareAnalyzer: TypeAwareAnalyzer;
+  private semgrepAnalyzer: SemgrepAnalyzer;
 
   private osvClient?: OsvClient;
 
-  /** `osvClient` is injectable so tests never reach the network. */
-  constructor(config: VettingConfig, deps: { osvClient?: OsvClient } = {}) {
+  constructor(config: VettingConfig, deps: { osvClient?: OsvClient; semgrepAnalyzer?: SemgrepAnalyzer } = {}) {
     this.config = config;
     this.osvClient = deps.osvClient;
     this.astAnalyzer = new AstAnalyzer();
@@ -66,6 +67,7 @@ export class VettrEngine {
     this.metadataAnalyzer = new MetadataAnalyzer();
     this.dependencyAnalyzer = new DependencyAnalyzer();
     this.typeAwareAnalyzer = new TypeAwareAnalyzer();
+    this.semgrepAnalyzer = deps.semgrepAnalyzer ?? new SemgrepAnalyzer();
   }
 
   async vetSkill(skillPath: string, tools: ToolsInterface): Promise<VettingReport> {
@@ -244,12 +246,15 @@ export class VettrEngine {
     const riskScore = this.calculateRiskScore(findings, networkCalls);
     const riskLevel = this.getRiskLevel(riskScore);
     const checksumSha256 = await this.calculateChecksum(files, tools, resolvedPath);
+    const semgrep = this.config.semgrepEnabled === true
+      ? await this.semgrepAnalyzer.analyze(files, tools)
+      : undefined;
 
     return {
       skillName: manifest.name || path.basename(resolvedPath),
       riskScore,
       riskLevel,
-      findings: this.deduplicateFindings(findings),
+      findings: this.deduplicateFindings([...findings, ...(semgrep?.findings ?? [])]),
       metadata: {
         authorVerified: !findings.some(
           (f) => f.category === 'PERMISSION_RISK' && f.message.includes('author'),
@@ -261,6 +266,7 @@ export class VettrEngine {
         checksumSha256,
         maliciousPackagesDb: maliciousDbInfo,
         osv: osvInfo,
+        ...(semgrep && { semgrep: semgrep.info }),
       },
       recommendation: this.getRecommendation(riskScore, findings),
       vettedAt: new Date().toISOString(),

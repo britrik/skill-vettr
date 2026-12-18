@@ -295,6 +295,9 @@ export default class SkillVettr implements OpenClawSkill {
       `│  Total Lines:         ${report.metadata.totalLines}`,
       `│  Checksum (SHA-256):  ${report.metadata.checksumSha256 ? report.metadata.checksumSha256.substring(0, 16) + '...' : 'N/A'}`,
       `│  Malicious-pkg DB:    ${this.formatMaliciousDb(report.metadata.maliciousPackagesDb)}`,
+      ...(report.metadata.semgrep ? [
+        `│  Semgrep OSS:         ${this.formatSemgrep(report.metadata.semgrep)}`,
+      ] : []),
       `└─────────────────────────────────────────────────────────────`,
       ``,
     ];
@@ -315,13 +318,14 @@ export default class SkillVettr implements OpenClawSkill {
     }
 
     // Findings
-    if (report.findings.length > 0) {
-      lines.push(`┌─ Findings (${report.findings.length}) ─────────────────────────────────────────`);
+    const baselineFindings = report.findings.filter((f) => f.source !== 'semgrep');
+    if (baselineFindings.length > 0) {
+      lines.push(`┌─ Findings (${baselineFindings.length}) ─────────────────────────────────────────`);
 
       const bySeverity = {
-        CRITICAL: report.findings.filter((f) => f.severity === 'CRITICAL'),
-        WARNING: report.findings.filter((f) => f.severity === 'WARNING'),
-        INFO: report.findings.filter((f) => f.severity === 'INFO'),
+        CRITICAL: baselineFindings.filter((f) => f.severity === 'CRITICAL'),
+        WARNING: baselineFindings.filter((f) => f.severity === 'WARNING'),
+        INFO: baselineFindings.filter((f) => f.severity === 'INFO'),
       };
 
       for (const [severity, findings] of Object.entries(bySeverity)) {
@@ -351,6 +355,17 @@ export default class SkillVettr implements OpenClawSkill {
       lines.push(`└─────────────────────────────────────────────────────────────`);
     }
 
+    const advisories = report.findings.filter((f) => f.source === 'semgrep');
+    if (advisories.length) {
+      lines.push(`┌─ Semgrep advisories (${advisories.length}; not scored) ──────────────────────`);
+      for (const f of advisories.slice(0, 5)) {
+        lines.push(`│    • ${f.category}: ${f.message}`);
+        lines.push(`│      File: ${f.file}:${f.line} (${f.evidence})`);
+      }
+      if (advisories.length > 5) lines.push(`│    ... and ${advisories.length - 5} more`);
+      lines.push(`└─────────────────────────────────────────────────────────────`);
+    }
+
     return lines.join('\n');
   }
 
@@ -366,6 +381,12 @@ export default class SkillVettr implements OpenClawSkill {
       default:
         return 'disabled';
     }
+  }
+
+  private formatSemgrep(info: NonNullable<VettingReport['metadata']['semgrep']>): string {
+    const count = info.scannedFiles === undefined ? '' : ` (${info.scannedFiles} file(s) scanned)`;
+    const reason = info.reason ? ` — ${info.reason}` : '';
+    return `${info.status === 'no-targets' ? 'no supported source files' : info.status}${count}${reason}`;
   }
 
   private formatRiskLevel(level: VettingReport['riskLevel']): string {

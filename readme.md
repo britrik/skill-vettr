@@ -118,6 +118,7 @@ Add to `~/.openclaw/config.json`:
 | `maliciousPackagesMaxAgeHours` | 168 | Index age at which reports mark the dataset stale |
 | `typeAwareMaxFiles` | 200 | Skip the type-aware rules (one INFO finding) above this many code files |
 | `typeAwareMaxBytes` | 2000000 | Skip the type-aware rules (one INFO finding) above this many bytes of code |
+| `semgrepEnabled` | `false` | Run the optional, advisory-only Semgrep OSS scan |
 
 ## Type-aware rules
 
@@ -134,6 +135,14 @@ After the per-file scan, skill-vettr loads every code file into one in-memory ts
 Untrusted input is the parameters of handlers passed to `*.commands.register(name, handler)` and `*.hooks.on(name, handler)`, and `process.argv`. Taint follows assignments, destructuring, property access, template literals, concatenation, `String()`, `JSON.stringify()`, `path.join()`/`path.resolve()`, common string methods, and arguments passed to functions declared in the skill. The evidence shows the flow, e.g. `args -> args.path -> cmd -> exec(...)`.
 
 Limits: taint does not follow values through object fields, return values, class members or across module boundaries, so it under-reports rather than over-reports.
+
+## Optional Semgrep OSS scan
+
+Install the external CLI (tested with `pipx install semgrep==1.186.0`), put `semgrep` on the OpenClaw process's trusted `PATH`, and set `"semgrepEnabled": true` in the `skill-vettr` config. The regular vetting commands then run five bundled taint rules locally with metrics and version checks disabled. Vettr does not install Semgrep, download rule packs, or execute the skill's code.
+
+The rules look for selected runtime inputs (such as arguments, environment variables, and code reading `SKILL.md`) flowing into shell execution, dynamic evaluation, filesystem or environment access, and network calls. They scan JS/TS, Python and Bash scripts with supported file extensions. They do not analyze `SKILL.md` prose as code or trace flows between files, languages, or processes.
+
+Semgrep findings are marked advisory and do not affect the risk score, recommendation, or installation hook. The report indicates if Semgrep is missing, fails, or only scans part of the source. The pass stages up to 200 eligible files, at most 1 MB per file and 2 MB total, and limits the scanner to 30 seconds. Skill-provided Semgrep/Git ignore files and inline suppressions are not honored; Vettr's normal file selection (including trusted `.vettrignore` exclusions) still applies.
 
 ## Risk Levels
 

@@ -139,6 +139,10 @@ To allow vetting paths under the current working directory, set `allowCwd: true`
 
 `typeAwareMaxFiles` (default 200) and `typeAwareMaxBytes` (default 2000000) cap the code loaded into the in-memory ts-morph project. Above either, the type-aware rules are skipped and the report gets one INFO finding saying so.
 
+### Optional Semgrep OSS scan
+
+Install Semgrep separately (tested with 1.186.0) on OpenClaw's trusted `PATH` and set `"semgrepEnabled": true` in the `skill-vettr` config. Vetting then runs bundled local taint rules over JS/TS, Python and Bash source. Findings are advisory and do not change the score or installation decision. If Semgrep is unavailable, fails, or scans only part of the skill, the report notes this and regular vetting results are still available.
+
 ## `.vettrignore`
 
 A `.vettrignore` file in the root of the scanned skill can exclude files or directories from analysis, for example test fixtures that contain deliberate malicious patterns.
