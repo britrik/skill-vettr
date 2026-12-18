@@ -77,7 +77,7 @@ export class DependencyAnalyzer {
     ]);
 
     for (const [name, specs] of specsByName) {
-      const external = specs.find((v) => v.startsWith('git') || v.startsWith('http') || v.includes('github:'));
+      const external = specs.find((v) => /^https?:/i.test(v) || /^(?:git|git\+\w+|github|gitlab|bitbucket|gist):/i.test(v) || v.includes('github:'));
       const local = specs.find((v) => v.startsWith('file:'));
 
       // Known malicious or user-blocked packages
@@ -186,7 +186,7 @@ export class DependencyAnalyzer {
       for (const [key, entry] of Object.entries(lockfile.packages)) {
         if (!entry || typeof entry !== 'object' || key === '') continue;
         const idx = key.lastIndexOf('node_modules/');
-        if (idx === -1 || entry.link === true || !fromRegistry(entry.resolved) || direct.has(key)) continue;
+        if (idx === -1 || entry.link === true || !fromRegistry(entry.resolved) || isDeclaredDirect(direct.get(key), entry.resolved)) continue;
         check(entry.name ?? key.slice(idx + 'node_modules/'.length), entry.version);
       }
     }
@@ -196,7 +196,7 @@ export class DependencyAnalyzer {
       for (const [name, entry] of Object.entries(deps)) {
         if (!entry || typeof entry !== 'object') continue;
         const version = entry.version;
-        const declaredDirect = depth === 0 && direct.has(`v1:${name}`);
+        const declaredDirect = depth === 0 && isDeclaredDirect(direct.get(`v1:${name}`), entry.resolved);
         if (!fromRegistry(entry.resolved) || declaredDirect || (typeof version === 'string' && isDirectSpec(name, version))) {
           walk(entry.dependencies, depth + 1);
           continue;
@@ -299,45 +299,68 @@ function collectManifestSpecs(packageJson: PackageJson): Map<string, string[]> {
 }
 
 /** True when a declared spec installs from a URL, git, or local path instead of a registry. */
-function isDirectSpec(name: string, spec: string): boolean {
-  return !spec.startsWith('npm:') && resolveNpmAlias(name, spec) === null;
+function isDirectSpec(_name: string, spec: string): boolean {
+  if (spec.startsWith('npm:')) return false;
+  return (
+    /^https?:\/\//i.test(spec) ||
+    /^(?:file|link|git|git\+\w+|github|gitlab|bitbucket|gist|workspace):/i.test(spec) ||
+    /^(?:\.{1,2}(?:\/|$)|~\/|\/)/.test(spec) ||
+    /^[\w.-]+\/[\w.-]+(?:#.*)?$/.test(spec)
+  );
+}
+
+/** A declared URL spec only excludes the lockfile entry when that URL is what was resolved (overrides can replace it). */
+function isDeclaredDirect(spec: string | undefined, resolved: unknown): boolean {
+  if (spec === undefined) return false;
+  if (!/^https?:\/\//i.test(spec) || typeof resolved !== 'string') return true;
+  const strip = (u: string) => u.replace(/#.*$/, '');
+  return strip(resolved) === strip(spec);
 }
 
 /**
  * Lockfile keys (v2/v3 `node_modules/...` paths, and `v1:<name>` for top-level v1 entries) whose
  * declaring spec, in the lockfile or the sibling package.json, is a direct URL/git/file spec.
  */
-function directUrlKeys(lockfile: PackageLock, sibling?: PackageJson | null): Set<string> {
-  const direct = new Set<string>();
-  const declared = (deps: Record<string, unknown> | null | undefined): [string, string][] =>
-    Object.entries(deps && typeof deps === 'object' ? deps : {}).filter(
-      (e): e is [string, string] => typeof e[1] === 'string' && isDirectSpec(e[0], e[1]),
-    );
-  const rootSpecs = sibling && typeof sibling === 'object' ? collectManifestSpecs(sibling) : new Map<string, string[]>();
-  for (const [name, specs] of rootSpecs) {
-    if (!specs.some((s) => isDirectSpec(name, s))) continue;
-    direct.add(`node_modules/${name}`);
-    direct.add(`v1:${name}`);
+function directUrlKeys(lockfile: PackageLock, sibling?: PackageJson | null): Map<string, string> {
+  const direct = new Map<string, string>();
+  if (!lockfile || typeof lockfile !== 'object') return direct;
+  // Effective spec per name. Later groups override earlier ones, as npm does:
+  // dependencies < optionalDependencies < devDependencies (root only).
+  const effective = (...groups: unknown[]): Map<string, string> => {
+    const out = new Map<string, string>();
+    for (const g of groups) {
+      if (!g || typeof g !== 'object') continue;
+      for (const [n, s] of Object.entries(g)) if (typeof s === 'string') out.set(n, s);
+    }
+    return out;
+  };
+  if (sibling && typeof sibling === 'object') {
+    for (const [name, spec] of effective(sibling.dependencies, sibling.optionalDependencies, sibling.devDependencies)) {
+      if (!isDirectSpec(name, spec)) continue;
+      direct.set(`node_modules/${name}`, spec);
+      direct.set(`v1:${name}`, spec);
+    }
   }
   const packages = lockfile.packages && typeof lockfile.packages === 'object' ? lockfile.packages : {};
   for (const [key, entry] of Object.entries(packages)) {
     if (!entry || typeof entry !== 'object') continue;
-    const e = entry as Record<string, Record<string, unknown> | null | undefined>;
-    const names = [...declared(e.dependencies), ...declared(e.optionalDependencies), ...(key === '' ? declared(e.devDependencies) : [])];
-    for (const [name] of names) {
+    const e = entry as Record<string, unknown>;
+    const specs = effective(e.dependencies, e.optionalDependencies, key === '' ? e.devDependencies : undefined);
+    for (const [name, spec] of specs) {
+      if (!isDirectSpec(name, spec)) continue;
       // Resolve like node: nearest node_modules/<name> from the declaring package upward.
       let base = key;
       for (;;) {
         const candidate = base === '' ? `node_modules/${name}` : `${base}/node_modules/${name}`;
         if (Object.hasOwn(packages, candidate)) {
-          direct.add(candidate);
+          direct.set(candidate, spec);
           break;
         }
         if (base === '') break;
         const i = base.lastIndexOf('/node_modules/');
         base = i === -1 ? '' : base.slice(0, i);
       }
-      if (key === '') direct.add(`v1:${name}`);
+      if (key === '') direct.set(`v1:${name}`, spec);
     }
   }
   return direct;
@@ -353,10 +376,7 @@ function fromRegistry(resolved: string | undefined): boolean {
 function resolveNpmAlias(name: string, spec: string): { name: string; spec: string } | null {
   if (!spec.startsWith('npm:')) {
     // git, URL and file: specs are not installed from the registry.
-    if (/^(git|https?:|file:|link:|github:|workspace:)/.test(spec) || (spec.includes('/') && !spec.startsWith('@'))) {
-      return null;
-    }
-    return { name, spec };
+    return isDirectSpec(name, spec) ? null : { name, spec };
   }
   const target = spec.slice(4);
   const at = target.lastIndexOf('@');

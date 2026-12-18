@@ -207,8 +207,10 @@ export class VettrEngine {
       if (LOCKFILE_NAMES.has(path.basename(file)) && !shadowedLock) {
         try {
           const lock = JSON.parse(content) as Record<string, never>;
-          if (maliciousDb) findings.push(...this.dependencyAnalyzer.analyzeLockfile(lock, file, maliciousDb));
-          pendingLockfiles.push({ file, lock });
+          if (lock && typeof lock === 'object' && !Array.isArray(lock)) {
+            if (maliciousDb) findings.push(...this.dependencyAnalyzer.analyzeLockfile(lock, file, maliciousDb));
+            pendingLockfiles.push({ file, lock });
+          }
         } catch {
           // A malformed lockfile has nothing to check; npm would refuse it too.
         }

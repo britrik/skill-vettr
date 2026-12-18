@@ -396,6 +396,60 @@ describe('OSV hardening', () => {
     assert.deepEqual(viaManifest, [{ name: 'ok', version: '1.0.0' }]);
   });
 
+  it('scans a registry tarball that an override substituted for a declared URL', () => {
+    const q = analyzer.extractLockfilePackages({
+      packages: {
+        '': { dependencies: { parent: '1.0.0' } },
+        'node_modules/parent': { version: '1.0.0', dependencies: { widget: 'https://example.com/widget.tgz' } },
+        'node_modules/widget': { version: '1.0.0', resolved: 'https://registry.npmjs.org/widget/-/widget-1.0.0.tgz' },
+      },
+    } as never);
+    assert.deepEqual(q, [{ name: 'parent', version: '1.0.0' }, { name: 'widget', version: '1.0.0' }]);
+  });
+
+  it('uses the effective root spec when a name is in several dependency groups', () => {
+    const lock = { packages: { 'node_modules/widget': { version: '1.0.0', resolved: 'https://registry.npmjs.org/widget/-/widget-1.0.0.tgz' } } };
+    const q = analyzer.extractLockfilePackages(lock as never, {
+      dependencies: { widget: 'https://example.com/widget.tgz' },
+      devDependencies: { widget: '^1.0.0' },
+    });
+    assert.deepEqual(q, [{ name: 'widget', version: '1.0.0' }]);
+  });
+
+  it('treats git-* dist-tags as registry specs', () => {
+    const q = analyzer.extractLockfilePackages(
+      { packages: { 'node_modules/widget': { version: '1.0.0' } } } as never,
+      { dependencies: { widget: 'git-next' } },
+    );
+    assert.deepEqual(q, [{ name: 'widget', version: '1.0.0' }]);
+  });
+
+  it('scans package.json when the lockfile is null', async () => {
+    const d = await fs.mkdtemp(path.join(os.tmpdir(), 'vettr-osv-null-'));
+    try {
+      await fs.writeFile(path.join(d, 'package.json'), JSON.stringify({ name: 's', version: '1.0.0', dependencies: { real: '1.0.0' } }));
+      await fs.writeFile(path.join(d, 'package-lock.json'), 'null');
+      const client = mockClient({});
+      const fsStat = (s: import('node:fs').Stats) => ({
+        isDirectory: () => s.isDirectory(), isFile: () => s.isFile(), isSymbolicLink: () => s.isSymbolicLink(),
+      });
+      const tools = {
+        readFile: (p: string) => fs.readFile(p, 'utf-8'),
+        readdir: (p: string) => fs.readdir(p),
+        stat: async (p: string) => fsStat(await fs.stat(p)),
+        lstat: async (p: string) => fsStat(await fs.lstat(p)),
+        realpath: (p: string) => fs.realpath(p),
+      } as unknown as ToolsInterface;
+      const cfg: VettingConfig = {
+        maxNetworkCalls: 5, allowedHosts: [], blockObfuscation: true, requireAuthor: false,
+        maxRiskScore: 50, checkTyposquatting: false, maliciousPatternsRefreshHours: 24,
+      };
+      await new VettrEngine(cfg, { osvClient: client }).vetSkill(d, tools);
+      assert.deepEqual(client.batches.flat(), [{ name: 'real', version: '1.0.0' }]);
+    } finally {
+      await fs.rm(d, { recursive: true, force: true });
+    }
+  });
   it('only queries package.json, not example.package.json', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vettr-osv-ex-'));
     try {
