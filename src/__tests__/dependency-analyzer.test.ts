@@ -285,6 +285,17 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
     assert.deepEqual(analyzer.extractLockfilePackages(lock as never), []);
   });
 
+  it('excludes standard https URL specs resolved to the identical URL', () => {
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        'node_modules/widget': { version: '1.0.0', resolved: 'https://example.com/widget-1.0.0.tgz' },
+      },
+    };
+    const sibling = { dependencies: { widget: 'https://example.com/widget-1.0.0.tgz' } };
+    assert.deepEqual(analyzer.extractLockfilePackages(lock, sibling), []);
+  });
+
   it('excludes lockfile entries declared as nested relative tarball specs', () => {
     const lock = {
       lockfileVersion: 3,
