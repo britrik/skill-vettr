@@ -5,6 +5,7 @@ import os from 'node:os';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { VettrEngine } from '../vettr-engine.js';
+import { SemgrepAnalyzer } from '../analyzers/semgrep-analyzer.js';
 import { VettingConfig, ToolsInterface } from '../types.js';
 
 const thisDir = path.dirname(fileURLToPath(import.meta.url));
@@ -112,6 +113,31 @@ async function writeHijackedDb(dir: string): Promise<string> {
 }
 
 describe('VettrEngine integration', () => {
+  it('only runs Semgrep when opted in and does not score advisory findings', async () => {
+    let runs = 0;
+    const semgrepAnalyzer = new SemgrepAnalyzer(async () => {
+      runs++;
+      return JSON.stringify({
+        results: [{
+          check_id: 'vettr-js-execution', path: 'targets/0.ts', start: { line: 1 },
+          extra: { message: 'Skill input flows to command or dynamic code execution.' },
+        }],
+        errors: [], paths: { scanned: ['targets/0.ts'] },
+      });
+    });
+    const dir = path.join(tempFixturesDir, 'safe-skill');
+    const baseline = await new VettrEngine(config, { semgrepAnalyzer }).vetSkill(dir, tools);
+    assert.equal(runs, 0);
+    assert.equal(baseline.metadata.semgrep, undefined);
+
+    const report = await new VettrEngine({ ...config, semgrepEnabled: true }, { semgrepAnalyzer }).vetSkill(dir, tools);
+    assert.equal(runs, 1);
+    assert.equal(report.metadata.semgrep?.status, 'completed');
+    assert.equal(report.findings.length, baseline.findings.length + 1);
+    assert.equal(report.riskScore, baseline.riskScore);
+    assert.equal(report.recommendation, baseline.recommendation);
+  });
+
   it('passes a safe skill with low risk score', async () => {
     const engine = new VettrEngine(config);
     const report = await engine.vetSkill(path.join(tempFixturesDir, 'safe-skill'), tools);

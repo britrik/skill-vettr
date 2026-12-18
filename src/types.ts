@@ -29,6 +29,13 @@ export interface SkillMetadata {
   /** Which OpenSSF malicious-packages dataset the scan used, so results can be reproduced. */
   maliciousPackagesDb?: MaliciousPackagesDbInfo;
   osv?: OsvScanInfo;
+  semgrep?: SemgrepScanInfo;
+}
+
+export interface SemgrepScanInfo {
+  status: 'no-targets' | 'unavailable' | 'error' | 'partial' | 'completed';
+  scannedFiles?: number;
+  reason?: string;
 }
 
 export interface OsvScanInfo {
@@ -64,6 +71,7 @@ export interface Finding {
   line?: number;
   evidence: string;
   cwe?: string;
+  source?: 'semgrep';
 }
 
 export type FindingCategory =
@@ -108,6 +116,8 @@ export interface VettingConfig {
   typeAwareMaxBytes?: number;
   /** Honour a .vettrignore shipped inside the scanned skill. Off by default: the scanned skill controls that file. */
   trustVettrignore?: boolean;
+  /** Run the optional, advisory-only Semgrep OSS pass. Off by default. */
+  semgrepEnabled?: boolean;
 }
 
 export interface AllowedRootsConfig {
