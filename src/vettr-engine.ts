@@ -121,6 +121,7 @@ export class VettrEngine {
     }
 
     const osvQueriesByFile = new Map<string, OsvQuery[]>();
+    const pendingLockfiles: { file: string; lock: Record<string, never> }[] = [];
     const codeFiles: CodeFile[] = [];
     const manifests: Record<string, RootManifest> = {};
 
@@ -184,7 +185,10 @@ export class VettrEngine {
           }
           const depFindings = this.dependencyAnalyzer.analyze(pkg, resolvedPath, this.config, maliciousDb);
           findings.push(...depFindings);
-          osvQueriesByFile.set(file, this.dependencyAnalyzer.extractManifestPackages(pkg));
+          // Only the real manifest is installed; e.g. example.package.json is not.
+          if (path.basename(file) === 'package.json') {
+            osvQueriesByFile.set(file, this.dependencyAnalyzer.extractManifestPackages(pkg));
+          }
         } catch {
           findings.push({
             id: crypto.randomBytes(8).toString('hex'),
@@ -204,7 +208,7 @@ export class VettrEngine {
         try {
           const lock = JSON.parse(content) as Record<string, never>;
           if (maliciousDb) findings.push(...this.dependencyAnalyzer.analyzeLockfile(lock, file, maliciousDb));
-          osvQueriesByFile.set(file, this.dependencyAnalyzer.extractLockfilePackages(lock));
+          pendingLockfiles.push({ file, lock });
         } catch {
           // A malformed lockfile has nothing to check; npm would refuse it too.
         }
@@ -216,6 +220,12 @@ export class VettrEngine {
         const metaFindings = this.metadataAnalyzer.analyze(manifest, resolvedPath, this.config);
         findings.push(...metaFindings);
       }
+    }
+
+    // Resolved after the loop so the sibling package.json is known whatever the file order.
+    for (const { file, lock } of pendingLockfiles) {
+      const sibling = manifests[path.dirname(file)] as Parameters<DependencyAnalyzer['extractLockfilePackages']>[1];
+      osvQueriesByFile.set(file, this.dependencyAnalyzer.extractLockfilePackages(lock, sibling));
     }
 
     const osvInfo = await this.checkOsv(osvQueriesByFile, findings);

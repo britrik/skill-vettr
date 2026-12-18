@@ -302,3 +302,124 @@ describe('VettrEngine with an injected OSV client', () => {
     assert.equal(report.metadata.osv?.source, 'offline');
   });
 });
+
+describe('OSV hardening', () => {
+  const analyzer = new DependencyAnalyzer();
+  const ok = (body: unknown): FetchLike => async () => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+
+  for (const [label, body] of [
+    ['null result entry', { results: [null] }],
+    ['non-array vulns', { results: [{ vulns: 'bad' }] }],
+    ['null vuln element', { results: [{ vulns: [null] }] }],
+    ['vuln without id', { results: [{ vulns: [{}] }] }],
+    ['non-string next_page_token', { results: [{ next_page_token: 5 }] }],
+  ] as const) {
+    it(`falls back offline on malformed response: ${label}`, async () => {
+      const res = await checkPackagesOnOsv([{ name: 'event-stream', version: '3.3.6' }], {
+        client: createOsvClient({ fetchImpl: ok(body) }),
+        fallbackNames: KNOWN_MALICIOUS_PACKAGES,
+      });
+      assert.equal(res.source, 'offline');
+      assert.equal(res.fallbackHits.length, 1);
+    });
+  }
+
+  it('treats an empty result object as no advisories', async () => {
+    const res = await checkPackagesOnOsv([{ name: 'a', version: '1.0.0' }], {
+      client: createOsvClient({ fetchImpl: ok({ results: [{}] }) }),
+    });
+    assert.equal(res.source, 'osv');
+    assert.deepEqual(res.hits, []);
+  });
+
+  it('follows next_page_token only for slots that have one', async () => {
+    const bodies: { queries: Record<string, unknown>[] }[] = [];
+    const fetchImpl: FetchLike = async (_u, init) => {
+      const body = JSON.parse(init.body) as { queries: Record<string, unknown>[] };
+      bodies.push(body);
+      const payload = bodies.length === 1
+        ? { results: [{ vulns: [{ id: 'GHSA-1' }], next_page_token: 'tok' }, { vulns: [{ id: 'GHSA-2' }] }] }
+        : { results: [{ vulns: [{ id: 'GHSA-1' }, { id: 'MAL-2025-1' }] }] };
+      return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+    };
+    const res = await checkPackagesOnOsv(
+      [{ name: 'a', version: '1.0.0' }, { name: 'b', version: '1.0.0' }],
+      { client: createOsvClient({ fetchImpl }) },
+    );
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[1]!.queries.length, 1);
+    assert.equal(bodies[1]!.queries[0]!.page_token, 'tok');
+    assert.equal((bodies[1]!.queries[0]!.package as { name: string }).name, 'a');
+    assert.equal(res.source, 'osv');
+    const a = res.hits.find((h) => h.name === 'a')!;
+    assert.deepEqual(a.malIds, ['MAL-2025-1']);
+    assert.deepEqual(a.otherIds, ['GHSA-1']);
+  });
+
+  it('bounds pagination and falls back offline', async () => {
+    let calls = 0;
+    const fetchImpl: FetchLike = async () => {
+      calls++;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ results: [{ next_page_token: 't' }] }) };
+    };
+    const res = await checkPackagesOnOsv([{ name: 'a', version: '1.0.0' }], { client: createOsvClient({ fetchImpl }) });
+    assert.equal(res.source, 'offline');
+    assert.equal(calls, 10);
+  });
+
+  it('optionalDependencies spec overrides dependencies before the exact-version check', () => {
+    assert.deepEqual(
+      analyzer.extractManifestPackages({ dependencies: { widget: '1.0.0' }, optionalDependencies: { widget: '1.0.1' } }),
+      [{ name: 'widget', version: '1.0.1' }],
+    );
+    assert.deepEqual(
+      analyzer.extractManifestPackages({ dependencies: { widget: '1.0.0' }, optionalDependencies: { widget: '^1.0.1' } }),
+      [],
+    );
+  });
+
+  it('excludes lockfile entries declared as direct tarball URLs', () => {
+    const q = analyzer.extractLockfilePackages({
+      packages: {
+        '': { dependencies: { tarball: 'https://example.com/tarball-1.0.0.tgz', normal: '^1.0.0', custom: '2.0.0' } },
+        'node_modules/tarball': { version: '1.0.0', resolved: 'https://example.com/tarball-1.0.0.tgz' },
+        'node_modules/normal': { version: '1.0.0', resolved: 'https://registry.npmjs.org/normal/-/normal-1.0.0.tgz' },
+        'node_modules/custom': { version: '2.0.0', resolved: 'https://npm.corp.example/custom/-/custom-2.0.0.tgz' },
+      },
+    } as never);
+    assert.deepEqual(q, [{ name: 'normal', version: '1.0.0' }, { name: 'custom', version: '2.0.0' }]);
+
+    const viaManifest = analyzer.extractLockfilePackages(
+      { dependencies: { tb: { version: '1.0.0', resolved: 'https://example.com/tb.tgz' }, ok: { version: '1.0.0' } } },
+      { dependencies: { tb: 'https://example.com/tb.tgz', ok: '1.0.0' } },
+    );
+    assert.deepEqual(viaManifest, [{ name: 'ok', version: '1.0.0' }]);
+  });
+
+  it('only queries package.json, not example.package.json', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vettr-osv-ex-'));
+    try {
+      await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 's', version: '1.0.0', dependencies: { real: '1.0.0' } }));
+      await fs.writeFile(path.join(dir, 'example.package.json'), JSON.stringify({ dependencies: { sample: '9.9.9' } }));
+      const client = mockClient({});
+      const fsStat = (s: import('node:fs').Stats) => ({
+        isDirectory: () => s.isDirectory(), isFile: () => s.isFile(), isSymbolicLink: () => s.isSymbolicLink(),
+      });
+      const tools = {
+        readFile: (p: string) => fs.readFile(p, 'utf-8'),
+        readdir: (p: string) => fs.readdir(p),
+        stat: async (p: string) => fsStat(await fs.stat(p)),
+        lstat: async (p: string) => fsStat(await fs.lstat(p)),
+        realpath: (p: string) => fs.realpath(p),
+      } as unknown as ToolsInterface;
+      const cfg: VettingConfig = {
+        maxNetworkCalls: 5, allowedHosts: [], blockObfuscation: true, requireAuthor: false,
+        maxRiskScore: 50, checkTyposquatting: false, maliciousPatternsRefreshHours: 24,
+      };
+      await new VettrEngine(cfg, { osvClient: client }).vetSkill(dir, tools);
+      assert.deepEqual(client.batches.flat(), [{ name: 'real', version: '1.0.0' }]);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});

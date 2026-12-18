@@ -52,19 +52,7 @@ export class DependencyAnalyzer {
 
     // Specs npm can install for each name: optionalDependencies replaces the same name in
     // dependencies, and devDependencies is installed too when the skill is the install root.
-    const specsByName = new Map<string, string[]>();
-    const addSpec = (name: string, spec: unknown) => {
-      if (typeof spec !== 'string') return;
-      const specs = specsByName.get(name) ?? [];
-      if (!specs.includes(spec)) specs.push(spec);
-      specsByName.set(name, specs);
-    };
-    const prod = packageJson.dependencies ?? {};
-    const optional = packageJson.optionalDependencies ?? {};
-    for (const name of new Set([...Object.keys(prod), ...Object.keys(optional)])) {
-      addSpec(name, Object.hasOwn(optional, name) ? optional[name] : prod[name]);
-    }
-    for (const [name, spec] of Object.entries(packageJson.devDependencies ?? {})) addSpec(name, spec);
+    const specsByName = collectManifestSpecs(packageJson);
 
     if (maliciousDb) {
       // One finding per package: the exact match if any spec has one, else the first possible one.
@@ -181,8 +169,9 @@ export class DependencyAnalyzer {
   }
 
   /** Registry-installed name/version pairs pinned in a lockfile (v1, v2 and v3), deduplicated. */
-  extractLockfilePackages(lockfile: PackageLock): OsvQuery[] {
+  extractLockfilePackages(lockfile: PackageLock, siblingManifest?: PackageJson | null): OsvQuery[] {
     const out: OsvQuery[] = [];
+    const direct = directUrlKeys(lockfile, siblingManifest);
     const seen = new Set<string>();
 
     const check = (name: string, version: unknown): void => {
@@ -197,7 +186,7 @@ export class DependencyAnalyzer {
       for (const [key, entry] of Object.entries(lockfile.packages)) {
         if (!entry || typeof entry !== 'object' || key === '') continue;
         const idx = key.lastIndexOf('node_modules/');
-        if (idx === -1 || entry.link === true || !fromRegistry(entry.resolved)) continue;
+        if (idx === -1 || entry.link === true || !fromRegistry(entry.resolved) || direct.has(key)) continue;
         check(entry.name ?? key.slice(idx + 'node_modules/'.length), entry.version);
       }
     }
@@ -207,7 +196,8 @@ export class DependencyAnalyzer {
       for (const [name, entry] of Object.entries(deps)) {
         if (!entry || typeof entry !== 'object') continue;
         const version = entry.version;
-        if (!fromRegistry(entry.resolved)) {
+        const declaredDirect = depth === 0 && direct.has(`v1:${name}`);
+        if (!fromRegistry(entry.resolved) || declaredDirect || (typeof version === 'string' && isDirectSpec(name, version))) {
           walk(entry.dependencies, depth + 1);
           continue;
         }
@@ -226,10 +216,8 @@ export class DependencyAnalyzer {
   extractManifestPackages(packageJson: PackageJson): OsvQuery[] {
     const out: OsvQuery[] = [];
     const seen = new Set<string>();
-    const groups = [packageJson.dependencies, packageJson.optionalDependencies, packageJson.devDependencies];
-    for (const group of groups) {
-      for (const [name, spec] of Object.entries(group ?? {})) {
-        if (typeof spec !== 'string') continue;
+    for (const [name, specs] of collectManifestSpecs(packageJson)) {
+      for (const spec of specs) {
         const target = resolveNpmAlias(name, spec);
         const version = target ? semver.valid(target.spec.replace(/^=/, '')) : null;
         if (!target || !version) continue;
@@ -238,8 +226,7 @@ export class DependencyAnalyzer {
         seen.add(key);
         out.push({ name: target.name, version });
       }
-    }
-    return out;
+    }    return out;
   }
 
   /**
@@ -287,6 +274,73 @@ export class DependencyAnalyzer {
     }
     return findings;
   }
+}
+
+/**
+ * Specs npm can install for each name: optionalDependencies replaces the same name in
+ * dependencies (whatever its spec form), and devDependencies is installed too when the
+ * skill is the install root.
+ */
+function collectManifestSpecs(packageJson: PackageJson): Map<string, string[]> {
+  const specsByName = new Map<string, string[]>();
+  const addSpec = (name: string, spec: unknown) => {
+    if (typeof spec !== 'string') return;
+    const specs = specsByName.get(name) ?? [];
+    if (!specs.includes(spec)) specs.push(spec);
+    specsByName.set(name, specs);
+  };
+  const prod = packageJson.dependencies ?? {};
+  const optional = packageJson.optionalDependencies ?? {};
+  for (const name of new Set([...Object.keys(prod), ...Object.keys(optional)])) {
+    addSpec(name, Object.hasOwn(optional, name) ? optional[name] : prod[name]);
+  }
+  for (const [name, spec] of Object.entries(packageJson.devDependencies ?? {})) addSpec(name, spec);
+  return specsByName;
+}
+
+/** True when a declared spec installs from a URL, git, or local path instead of a registry. */
+function isDirectSpec(name: string, spec: string): boolean {
+  return !spec.startsWith('npm:') && resolveNpmAlias(name, spec) === null;
+}
+
+/**
+ * Lockfile keys (v2/v3 `node_modules/...` paths, and `v1:<name>` for top-level v1 entries) whose
+ * declaring spec, in the lockfile or the sibling package.json, is a direct URL/git/file spec.
+ */
+function directUrlKeys(lockfile: PackageLock, sibling?: PackageJson | null): Set<string> {
+  const direct = new Set<string>();
+  const declared = (deps: Record<string, unknown> | null | undefined): [string, string][] =>
+    Object.entries(deps && typeof deps === 'object' ? deps : {}).filter(
+      (e): e is [string, string] => typeof e[1] === 'string' && isDirectSpec(e[0], e[1]),
+    );
+  const rootSpecs = sibling && typeof sibling === 'object' ? collectManifestSpecs(sibling) : new Map<string, string[]>();
+  for (const [name, specs] of rootSpecs) {
+    if (!specs.some((s) => isDirectSpec(name, s))) continue;
+    direct.add(`node_modules/${name}`);
+    direct.add(`v1:${name}`);
+  }
+  const packages = lockfile.packages && typeof lockfile.packages === 'object' ? lockfile.packages : {};
+  for (const [key, entry] of Object.entries(packages)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const e = entry as Record<string, Record<string, unknown> | null | undefined>;
+    const names = [...declared(e.dependencies), ...declared(e.optionalDependencies), ...(key === '' ? declared(e.devDependencies) : [])];
+    for (const [name] of names) {
+      // Resolve like node: nearest node_modules/<name> from the declaring package upward.
+      let base = key;
+      for (;;) {
+        const candidate = base === '' ? `node_modules/${name}` : `${base}/node_modules/${name}`;
+        if (Object.hasOwn(packages, candidate)) {
+          direct.add(candidate);
+          break;
+        }
+        if (base === '') break;
+        const i = base.lastIndexOf('/node_modules/');
+        base = i === -1 ? '' : base.slice(0, i);
+      }
+      if (key === '') direct.add(`v1:${name}`);
+    }
+  }
+  return direct;
 }
 
 /** False for lockfile entries installed from git, a local path or a local tarball rather than a registry. */
