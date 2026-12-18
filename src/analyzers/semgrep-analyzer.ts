@@ -23,6 +23,33 @@ const RULE_CATEGORIES = new Map<string, FindingCategory>([
 type Scan = { info: SemgrepScanInfo; findings: Finding[] };
 type Run = (cwd: string, args: string[]) => Promise<string>;
 
+const activeGroups = new Set<() => void>();
+const stopGroups = () => { for (const stop of activeGroups) stop(); };
+function onHostSignal(signal: NodeJS.Signals): void {
+  stopGroups();
+  if (process.listenerCount(signal) === 1) {
+    process.removeListener(signal, onHostSignal);
+    process.kill(process.pid, signal);
+  }
+}
+
+function trackGroup(stop: () => void): () => void {
+  if (!activeGroups.size) {
+    process.prependListener('SIGINT', onHostSignal);
+    process.prependListener('SIGTERM', onHostSignal);
+    process.prependListener('exit', stopGroups);
+  }
+  activeGroups.add(stop);
+  return () => {
+    activeGroups.delete(stop);
+    if (!activeGroups.size) {
+      process.removeListener('SIGINT', onHostSignal);
+      process.removeListener('SIGTERM', onHostSignal);
+      process.removeListener('exit', stopGroups);
+    }
+  };
+}
+
 export function runSemgrep(cwd: string, args: string[], timeoutMs = 30_000): Promise<string> {
   const processGroup = process.platform !== 'win32';
   const child = spawn('semgrep', args, {
@@ -42,9 +69,10 @@ export function runSemgrep(cwd: string, args: string[], timeoutMs = 30_000): Pro
     const output: Buffer[] = [];
     let bytes = 0;
     let exceeded = false;
+    let stopped = false;
     const stop = () => {
-      if (exceeded) return;
-      exceeded = true;
+      if (stopped) return;
+      stopped = true;
       try {
         if (processGroup && child.pid) process.kill(-child.pid, 'SIGKILL');
         else child.kill('SIGKILL');
@@ -53,19 +81,28 @@ export function runSemgrep(cwd: string, args: string[], timeoutMs = 30_000): Pro
       }
       child.stdout.destroy();
     };
-    const timer = setTimeout(stop, timeoutMs);
+    const hitLimit = () => {
+      exceeded = true;
+      stop();
+    };
+    const untrack = processGroup ? trackGroup(stop) : undefined;
+    const cleanup = () => {
+      clearTimeout(timer);
+      untrack?.();
+    };
+    const timer = setTimeout(hitLimit, timeoutMs);
     child.stdout.on('data', (chunk: Buffer) => {
       if (exceeded) return;
       bytes += chunk.length;
-      if (bytes > 2_000_000) stop();
+      if (bytes > 2_000_000) hitLimit();
       else output.push(chunk);
     });
     child.once('error', (error) => {
-      clearTimeout(timer);
+      cleanup();
       reject(error);
     });
     child.once('close', (code) => {
-      clearTimeout(timer);
+      cleanup();
       if (exceeded) reject(Object.assign(new Error('Semgrep scan limit exceeded'), { killed: true }));
       else if (code !== 0) reject(new Error('Semgrep scan failed'));
       else resolve(Buffer.concat(output).toString('utf8'));

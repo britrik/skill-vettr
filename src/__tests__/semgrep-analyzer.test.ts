@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runSemgrep, SemgrepAnalyzer } from '../analyzers/semgrep-analyzer.js';
 
 const source = path.resolve('source', '--example.ts');
@@ -107,9 +110,12 @@ it('terminates the scanner and its workers on timeout', { skip: process.platform
       'wait',
     ].join('\n'), { mode: 0o700 });
     process.env.PATH = cwd;
+    const signals = ['SIGINT', 'SIGTERM', 'exit'] as const;
+    const listeners = signals.map((signal) => process.listenerCount(signal));
     const start = performance.now();
     await assert.rejects(runSemgrep(cwd, [], 500), { killed: true });
     assert.ok(performance.now() - start < 5000, 'timeout must not wait for the worker to exit normally');
+    assert.deepEqual(signals.map((signal) => process.listenerCount(signal)), listeners);
     workerPid = Number(await fs.readFile(worker, 'utf8'));
     assert.ok(Number.isSafeInteger(workerPid) && workerPid > 1);
     if (process.platform === 'linux') {
@@ -122,6 +128,53 @@ it('terminates the scanner and its workers on timeout', { skip: process.platform
     }
     if (previous === undefined) delete process.env.PATH;
     else process.env.PATH = previous;
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+});
+
+it('stops the detached scanner when its host is interrupted or exits', { skip: process.platform !== 'linux' }, async () => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'vettr-host-exit-test-'));
+  try {
+    await fs.writeFile(path.join(cwd, 'semgrep'), [
+      '#!/bin/sh',
+      'echo "$$" > scanner',
+      'exec /bin/sleep 10',
+    ].join('\n'), { mode: 0o700 });
+    const moduleUrl = new URL('../analyzers/semgrep-analyzer.js', import.meta.url).href;
+    for (const signal of ['SIGINT', 'SIGTERM', null] as const) {
+      const host = spawn(process.execPath, ['--input-type=module', '-e', `
+        import { runSemgrep } from ${JSON.stringify(moduleUrl)};
+        const scan = runSemgrep(process.cwd(), []);
+        if (process.env.TEST_EXIT) process.on('message', () => process.exit(23));
+        await scan;
+      `], { cwd, env: { PATH: cwd, TEST_EXIT: signal ? '' : '1' }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+      const exit = once(host, 'exit');
+      const pidFile = path.join(cwd, 'scanner');
+      let scannerPid = 0;
+      try {
+        for (let attempt = 0; attempt < 100 && scannerPid <= 1; attempt++) {
+          scannerPid = Number(await fs.readFile(pidFile, 'utf8').catch(() => '0'));
+          if (scannerPid <= 1) await delay(20);
+        }
+        assert.ok(scannerPid > 1, 'scanner must be running before host shutdown');
+        if (signal) host.kill(signal);
+        else host.send('exit');
+        assert.deepEqual(await exit, [signal ? null : 23, signal]);
+        const running = async () => {
+          const stat = await fs.readFile(`/proc/${scannerPid}/stat`, 'utf8').catch(() => '');
+          return stat && !stat.split(') ')[1]?.startsWith('Z');
+        };
+        for (let attempt = 0; attempt < 50 && await running(); attempt++) await delay(20);
+        assert.ok(!(await running()), 'scanner must stop when the host shuts down');
+      } finally {
+        if (host.exitCode === null && host.signalCode === null) host.kill();
+        if (scannerPid > 1) {
+          try { process.kill(scannerPid, 'SIGKILL'); } catch { /* scanner already exited */ }
+        }
+        await fs.rm(pidFile, { force: true });
+      }
+    }
+  } finally {
     await fs.rm(cwd, { recursive: true, force: true });
   }
 });
