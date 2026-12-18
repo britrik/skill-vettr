@@ -533,7 +533,7 @@ describe('VettrEngine with CVE Lite', () => {
     await fs.mkdir(skillDir);
     await fs.writeFile(dbFile(), 'test snapshot');
     await fs.writeFile(path.join(skillDir, 'package.json'), JSON.stringify({
-      dependencies: { alias: 'npm:@scope/real@1.0.0', shadowed: 'npm:@scope/real@9.0.0' },
+      dependencies: { alias: 'npm:@scope/real@1.0.0', secondAlias: 'npm:@scope/real@1.0.0', shadowed: 'npm:@scope/real@9.0.0' },
       optionalDependencies: { shadowed: 'npm:@scope/real@2.0.0' },
       devDependencies: { range: 'npm:@scope/real@^3.0.0' },
     }));
@@ -549,7 +549,8 @@ describe('VettrEngine with CVE Lite', () => {
       }
       versions.push(version);
       return scanReport('package-json', [
-        finding('@scope/real', 'direct', [advisory('GHSA-alias', 'medium')], 'Upgrade registry target.', version),
+        { ...finding('@scope/real', 'direct', [advisory('GHSA-alias', 'medium')], 'Upgrade registry target.', version),
+          firstFixedVersion: '4.0.0' },
       ]);
     });
     const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
@@ -557,7 +558,14 @@ describe('VettrEngine with CVE Lite', () => {
     }).vetSkill(skillDir, tools);
     assert.deepEqual(versions, ['1.0.0', '2.0.0']);
     assert.equal(report.metadata.cveLite?.status, 'partial');
-    assert.equal(report.findings.filter((f) => f.source === 'cve-lite').length, 2);
+    const hits = report.findings.filter((f) => f.source === 'cve-lite');
+    assert.deepEqual(hits.map((f) => f.message), [
+      'CVE Lite vulnerability (direct): alias@npm:@scope/real@1.0.0',
+      'CVE Lite vulnerability (direct): secondAlias@npm:@scope/real@1.0.0',
+      'CVE Lite vulnerability (direct): shadowed@npm:@scope/real@2.0.0',
+    ]);
+    assert.match(hits[0]?.remediation ?? '', /"alias" alias to npm:@scope\/real@4\.0\.0/);
+    assert.match(hits[1]?.remediation ?? '', /"secondAlias" alias/);
   });
 
   it('keeps both regular and alias lockfile findings for the same registry release', async () => {
