@@ -20,10 +20,10 @@ const BASE_CONFIG: VettingConfig = {
 describe('DependencyAnalyzer', () => {
   const analyzer = new DependencyAnalyzer();
 
-  it('flags known malicious packages', () => {
+  it('does not block dependency names without policy or advisory data', () => {
     const pkg = { dependencies: { 'event-stream': '^4.0.0' } };
     const findings = analyzer.analyze(pkg, '/test', BASE_CONFIG);
-    assert.ok(findings.some((f) => f.category === 'DEPENDENCY_RISK' && f.message.includes('Blocked')));
+    assert.ok(!findings.some((f) => f.category === 'DEPENDENCY_RISK' && f.message.includes('Blocked')));
   });
 
   it('flags user-configured blocked packages', () => {
@@ -127,11 +127,11 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
     assert.equal(f?.evidence, 'innocent@npm:evil-pkg@^2.0.0');
   });
 
-  it('applies the built-in checks to optionalDependencies without a dataset', () => {
+  it('applies explicit blocking and URL checks to optionalDependencies without a dataset', () => {
     const findings = analyzer.analyze(
       { optionalDependencies: { 'event-stream': '*', fork: 'git+https://example.com/x.git' } },
       '/test',
-      BASE_CONFIG,
+      { ...BASE_CONFIG, blockedPackages: ['event-stream'] },
     );
     assert.equal(findings.find((x) => x.message === 'Blocked dependency: event-stream')?.severity, 'CRITICAL');
     assert.ok(findings.some((x) => x.evidence?.includes('git+https://example.com/x.git')));
@@ -141,7 +141,7 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
     const findings = analyzer.analyze(
       { devDependencies: { 'event-stream': 'git+https://example.com/es.git' }, optionalDependencies: { 'event-stream': '4.0.1' } },
       '/test',
-      BASE_CONFIG,
+      { ...BASE_CONFIG, blockedPackages: ['event-stream'] },
     );
     assert.ok(findings.some((x) => x.evidence === 'event-stream@git+https://example.com/es.git'));
     assert.equal(findings.filter((x) => x.message === 'Blocked dependency: event-stream').length, 1);
@@ -190,8 +190,13 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
     assert.ok(!findings.some((x) => x.message.includes('OpenSSF')));
   });
 
-  it('keeps the built-in list when the dataset is not synced', () => {
-    const findings = analyzer.analyze({ dependencies: { 'event-stream': '3.3.6' } }, '/test', BASE_CONFIG, null);
+  it('keeps explicit blocks when the dataset is not synced', () => {
+    const findings = analyzer.analyze(
+      { dependencies: { 'event-stream': '3.3.6' } },
+      '/test',
+      { ...BASE_CONFIG, blockedPackages: ['event-stream'] },
+      null,
+    );
     assert.ok(findings.some((x) => x.message === 'Blocked dependency: event-stream'));
   });
 

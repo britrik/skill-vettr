@@ -14,10 +14,11 @@ import {
   ToolsInterface,
 } from './types.js';
 import { AstAnalyzer } from './analyzers/ast-analyzer.js';
+import { CVE_LITE_INPUTS, CveLiteAnalyzer } from './analyzers/cve-lite-analyzer.js';
 import { PatternAnalyzer } from './analyzers/pattern-analyzer.js';
 import { SemgrepAnalyzer } from './analyzers/semgrep-analyzer.js';
 import { MetadataAnalyzer } from './analyzers/metadata-analyzer.js';
-import { DependencyAnalyzer, KNOWN_MALICIOUS_PACKAGES } from './analyzers/dependency-analyzer.js';
+import { DependencyAnalyzer } from './analyzers/dependency-analyzer.js';
 import { OsvClient, OsvQuery, checkPackagesOnOsv } from './utils/osv-client.js';
 import { CodeFile, RootManifest, TypeAwareAnalyzer } from './analyzers/type-aware-analyzer.js';
 import { sanitisePath, getAllowedRoots, truncateEvidence } from './utils/sanitise.js';
@@ -51,6 +52,7 @@ const CATEGORY_WEIGHTS: Record<FindingCategory, number> = {
 export class VettrEngine {
   private config: VettingConfig;
   private astAnalyzer: AstAnalyzer;
+  private cveLiteAnalyzer: CveLiteAnalyzer;
   private patternAnalyzer: PatternAnalyzer;
   private metadataAnalyzer: MetadataAnalyzer;
   private dependencyAnalyzer: DependencyAnalyzer;
@@ -59,10 +61,15 @@ export class VettrEngine {
 
   private osvClient?: OsvClient;
 
-  constructor(config: VettingConfig, deps: { osvClient?: OsvClient; semgrepAnalyzer?: SemgrepAnalyzer } = {}) {
+  constructor(config: VettingConfig, deps: {
+    osvClient?: OsvClient;
+    semgrepAnalyzer?: SemgrepAnalyzer;
+    cveLiteAnalyzer?: CveLiteAnalyzer;
+  } = {}) {
     this.config = config;
     this.osvClient = deps.osvClient;
     this.astAnalyzer = new AstAnalyzer();
+    this.cveLiteAnalyzer = deps.cveLiteAnalyzer ?? new CveLiteAnalyzer();
     this.patternAnalyzer = new PatternAnalyzer();
     this.metadataAnalyzer = new MetadataAnalyzer();
     this.dependencyAnalyzer = new DependencyAnalyzer();
@@ -123,6 +130,8 @@ export class VettrEngine {
     }
 
     const osvQueriesByFile = new Map<string, OsvQuery[]>();
+    const cveLiteInputs = new Map<string, string>();
+    const cveLiteDbPath = this.config.cveLiteDbPath;
     const pendingLockfiles: { file: string; lock: Record<string, never> }[] = [];
     const codeFiles: CodeFile[] = [];
     const manifests: Record<string, RootManifest> = {};
@@ -133,7 +142,9 @@ export class VettrEngine {
       const ext = path.extname(file).toLowerCase();
 
       // Skip binary files
-      if (!TEXT_EXTENSIONS.has(ext)) continue;
+      const basename = path.basename(file);
+      const cveLiteInput = cveLiteDbPath && CVE_LITE_INPUTS.has(basename);
+      if (!TEXT_EXTENSIONS.has(ext) && !cveLiteInput) continue;
 
       let content: string;
       try {
@@ -141,6 +152,12 @@ export class VettrEngine {
       } catch {
         continue;
       }
+      if (cveLiteInput
+          && !(basename === 'package-lock.json' && activeShrinkwrapDirs.has(path.dirname(file)))) {
+        cveLiteInputs.set(file, content);
+      }
+
+      if (!TEXT_EXTENSIONS.has(ext)) continue;
 
       fileCount++;
       totalLines += content.split('\n').length;
@@ -230,9 +247,13 @@ export class VettrEngine {
     for (const { file, lock } of pendingLockfiles) {
       const sibling = manifests[path.dirname(file)] as Parameters<DependencyAnalyzer['extractLockfilePackages']>[1];
       osvQueriesByFile.set(file, this.dependencyAnalyzer.extractLockfilePackages(lock, sibling));
+      if (path.basename(file) === 'package-lock.json') {
+        cveLiteInputs.delete(path.join(path.dirname(file), 'npm-shrinkwrap.json'));
+      }
     }
-
     const osvInfo = await this.checkOsv(osvQueriesByFile, findings);
+    const cveLite = cveLiteDbPath ? await this.cveLiteAnalyzer.analyze(cveLiteInputs, cveLiteDbPath) : undefined;
+    findings.push(...(cveLite?.findings ?? []));
 
     findings.push(...this.typeAwareAnalyzer.analyze({
       rootDir: resolvedPath,
@@ -266,6 +287,7 @@ export class VettrEngine {
         checksumSha256,
         maliciousPackagesDb: maliciousDbInfo,
         osv: osvInfo,
+        ...(cveLite && { cveLite: cveLite.info }),
         ...(semgrep && { semgrep: semgrep.info }),
       },
       recommendation: this.getRecommendation(riskScore, findings),
@@ -274,22 +296,20 @@ export class VettrEngine {
     };
   }
 
-  /** Batch-query OSV for every collected package; falls back to the built-in list offline. */
+  /** Batch-query OSV for OpenSSF MAL advisories and, without CVE Lite, basic vulnerability notices. */
   private async checkOsv(queriesByFile: Map<string, OsvQuery[]>, findings: Finding[]): Promise<OsvScanInfo> {
     const all = [...queriesByFile.values()].flat();
     const offline = this.config.osvOffline === true || process.env.SKILL_VETTR_OFFLINE === '1';
     const result = await checkPackagesOnOsv(all, {
       client: this.osvClient,
       offline,
-      fallbackNames: KNOWN_MALICIOUS_PACKAGES,
     });
     for (const [file, queries] of queriesByFile) {
       const keys = new Set(queries.map((q) => `${q.name}@${q.version}`));
       const inFile = (h: OsvQuery) => keys.has(`${h.name}@${h.version}`);
       findings.push(...this.dependencyAnalyzer.osvFindings({
         ...result,
-        hits: result.hits.filter(inFile),
-        fallbackHits: result.fallbackHits.filter(inFile),
+        hits: result.hits.filter(inFile).map((hit) => this.config.cveLiteDbPath ? { ...hit, otherIds: [] } : hit),
       }, file));
     }
     return {

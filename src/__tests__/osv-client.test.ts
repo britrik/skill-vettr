@@ -12,7 +12,7 @@ import {
   chunk,
   createOsvClient,
 } from '../utils/osv-client.js';
-import { DependencyAnalyzer, KNOWN_MALICIOUS_PACKAGES } from '../analyzers/dependency-analyzer.js';
+import { DependencyAnalyzer } from '../analyzers/dependency-analyzer.js';
 import { VettrEngine } from '../vettr-engine.js';
 import { ToolsInterface, VettingConfig } from '../types.js';
 
@@ -70,14 +70,14 @@ describe('checkPackagesOnOsv', () => {
     assert.equal(client.batches.length, 0);
   });
 
-  it('falls back to the built-in list when the client throws', async () => {
+  it('reports an offline scan without hits when the client throws', async () => {
     const res = await checkPackagesOnOsv(
       [{ name: 'event-stream', version: '3.3.6' }, { name: 'left-pad', version: '1.3.0' }],
-      { client: failingClient, fallbackNames: KNOWN_MALICIOUS_PACKAGES },
+      { client: failingClient },
     );
     assert.equal(res.source, 'offline');
     assert.match(res.reason ?? '', /ECONNREFUSED/);
-    assert.deepEqual(res.fallbackHits, [{ name: 'event-stream', version: '3.3.6' }]);
+    assert.deepEqual(res.hits, []);
   });
 
   it('discards partial results when a later chunk fails', async () => {
@@ -101,11 +101,10 @@ describe('checkPackagesOnOsv', () => {
     const res = await checkPackagesOnOsv([{ name: 'flatmap-stream', version: '0.1.1' }], {
       client,
       offline: true,
-      fallbackNames: KNOWN_MALICIOUS_PACKAGES,
     });
     assert.equal(client.batches.length, 0);
     assert.equal(res.source, 'offline');
-    assert.equal(res.fallbackHits.length, 1);
+    assert.equal(res.hits.length, 0);
   });
 
   it('falls back when the client returns the wrong number of results', async () => {
@@ -140,11 +139,10 @@ describe('createOsvClient (mock fetch)', () => {
     const fetchImpl: FetchLike = async () => ({ ok: false, status: 503, text: async () => '' });
     const res = await checkPackagesOnOsv([{ name: 'event-stream', version: '3.3.6' }], {
       client: createOsvClient({ fetchImpl }),
-      fallbackNames: KNOWN_MALICIOUS_PACKAGES,
     });
     assert.equal(res.source, 'offline');
     assert.match(res.reason ?? '', /503/);
-    assert.equal(res.fallbackHits.length, 1);
+    assert.equal(res.hits.length, 0);
   });
 
   it('rejects malformed payloads', async () => {
@@ -184,14 +182,12 @@ describe('DependencyAnalyzer OSV integration', () => {
     assert.ok(!findings.some((f) => f.severity === 'CRITICAL' && f.message.includes('old')));
   });
 
-  it('flags built-in list packages CRITICAL when offline', async () => {
+  it('does not invent OSV findings when offline', async () => {
     const result = await checkPackagesOnOsv([{ name: 'event-stream', version: '3.3.6' }], {
       client: failingClient,
-      fallbackNames: KNOWN_MALICIOUS_PACKAGES,
     });
     const findings = analyzer.osvFindings(result, 'f');
-    assert.equal(findings.length, 1);
-    assert.equal(findings[0]?.severity, 'CRITICAL');
+    assert.equal(findings.length, 0);
   });
 
   it('extracts versions from lockfile v3, v2 and v1 layouts', () => {
@@ -317,10 +313,9 @@ describe('OSV hardening', () => {
     it(`falls back offline on malformed response: ${label}`, async () => {
       const res = await checkPackagesOnOsv([{ name: 'event-stream', version: '3.3.6' }], {
         client: createOsvClient({ fetchImpl: ok(body) }),
-        fallbackNames: KNOWN_MALICIOUS_PACKAGES,
       });
       assert.equal(res.source, 'offline');
-      assert.equal(res.fallbackHits.length, 1);
+      assert.equal(res.hits.length, 0);
     });
   }
 
