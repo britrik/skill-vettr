@@ -329,11 +329,27 @@ function isDeclaredDirect(spec: string | undefined, resolved: unknown): boolean 
   if (spec === undefined) return false;
   // npm overrides can replace a declared non-URL spec (file:, git, local tarball) with a
   // registry version; the lockfile then pins registry bits that still need advisory checks.
-  if (typeof resolved === 'string' && /^https?:\/\//i.test(resolved) && !/^https?:\//i.test(spec)) return false;
+  if (
+    typeof resolved === 'string' &&
+    /^https?:\/\//i.test(resolved) &&
+    !/^https?:\//i.test(spec) &&
+    isRegistryResolved(resolved)
+  ) return false;
   if (!/^https?:\//i.test(spec) || typeof resolved !== 'string') return true;
   // npm normalizes single-slash URL specs (https:/host/path) to the standard form before resolving.
   const strip = (u: string) => u.replace(/^(https?):\/(?!\/)/i, '$1://').replace(/#.*$/, '');
   return strip(resolved) === strip(spec);
+}
+
+/**
+ * Registry tarball URLs npm writes into lockfiles, excluding arbitrary HTTPS tarball sources. */
+function isRegistryResolved(resolved: string): boolean {
+  try {
+    const host = new URL(resolved).hostname.toLowerCase();
+    return host === 'registry.npmjs.org' || host.endsWith('.npmjs.org') || host === 'registry.yarnpkg.com';
+  } catch {
+    return false;
+  }
 }
 
 /**
