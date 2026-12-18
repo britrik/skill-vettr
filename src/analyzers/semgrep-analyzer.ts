@@ -115,7 +115,8 @@ export class SemgrepAnalyzer {
         const size = Buffer.byteLength(content);
         if (size > MAX_FILE_BYTES || bytes + size > MAX_BYTES) continue;
         const ext = path.extname(file).toLowerCase();
-        const target = path.join(cwd, 'targets', `${targets.size}${ext}`);
+        const stagedExt = ext === '.mts' || ext === '.cts' ? '.ts' : ext;
+        const target = path.join(cwd, 'targets', `${targets.size}${stagedExt}`);
         await fs.writeFile(target, content);
         targets.set(target, file);
         bytes += size;
