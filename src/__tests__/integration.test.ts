@@ -459,6 +459,23 @@ describe('VettrEngine with CVE Lite', () => {
     }, { cveLiteAnalyzer: analyzer }).vetSkill(skillDir, tools);
     assert.equal(report.metadata.cveLite?.status, 'completed');
   });
+
+  it('stages only project-relative workspace patterns', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-workspace-boundary');
+    await fs.mkdir(skillDir);
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const packages = ['packages/*', '../outside', '..\\outside', '/absolute', 'C:\\absolute', '! ../outside'];
+    await fs.writeFile(path.join(skillDir, 'package.json'), JSON.stringify({ workspaces: { packages } }));
+    const analyzer = new CveLiteAnalyzer(async (dir) => {
+      const staged = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf8'));
+      assert.deepEqual(staged.workspaces.packages, ['packages/*']);
+      return scanReport('package-json', []);
+    });
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.equal(report.metadata.cveLite?.status, 'completed');
+  });
 });
 
 describe('VettrEngine with the OpenSSF malicious-packages index', () => {
