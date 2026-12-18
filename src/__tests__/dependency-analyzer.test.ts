@@ -280,7 +280,9 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
         'node_modules/widget': { version: '1.0.0', resolved: 'https://example.com/widget-1.0.0.tgz' },
       },
     };
-    assert.deepEqual(analyzer.extractLockfilePackages(lock), []);
+    // The v3 root entry carries the manifest's specs as plain strings, which LockfileEntry
+    // types as nested entries; cast like the real shape npm writes.
+    assert.deepEqual(analyzer.extractLockfilePackages(lock as never), []);
   });
 
   it('excludes lockfile entries declared as nested relative tarball specs', () => {
