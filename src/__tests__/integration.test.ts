@@ -551,6 +551,32 @@ describe('VettrEngine with CVE Lite', () => {
     assert.equal(report.metadata.cveLite?.status, 'partial');
     assert.equal(report.findings.filter((f) => f.source === 'cve-lite').length, 2);
   });
+
+  it('keeps both regular and alias lockfile findings for the same registry release', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-lock-aliases');
+    await fs.mkdir(skillDir);
+    await fs.writeFile(dbFile(), 'test snapshot');
+    await fs.writeFile(path.join(skillDir, 'package-lock.json'), JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: { real: '1.0.0', alias: 'npm:real@1.0.0' } },
+        'node_modules/real': { version: '1.0.0' },
+        'node_modules/alias': { name: 'real', version: '1.0.0' },
+      },
+    }));
+    const vulns = [advisory('GHSA-alias', 'medium')];
+    const analyzer = new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('real', 'direct', vulns, 'Upgrade real.'),
+      { ...finding('alias', 'direct', vulns, 'Update alias.'), registryPackage: 'real' },
+    ]));
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(report.findings.filter((f) => f.source === 'cve-lite').map((f) => f.message), [
+      'CVE Lite vulnerability (direct): real@1.0.0',
+      'CVE Lite vulnerability (direct): alias@1.0.0',
+    ]);
+  });
 });
 
 describe('VettrEngine with the OpenSSF malicious-packages index', () => {
