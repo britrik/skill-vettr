@@ -289,11 +289,22 @@ describe('DependencyAnalyzer with the OpenSSF malicious-packages index', () => {
     const lock = {
       lockfileVersion: 3,
       packages: {
-        'node_modules/widget': { version: '1.0.0', resolved: 'https://registry.example.com/widget/-/widget-1.0.0.tgz' },
+        'node_modules/widget': { version: '1.0.0', resolved: 'file:vendor/patched/widget-1.0.0.tgz' },
       },
     };
     const sibling = { dependencies: { widget: 'vendor/patched/widget-1.0.0.tgz' } };
     assert.deepEqual(analyzer.extractLockfilePackages(lock, sibling), []);
+  });
+
+  it('keeps lockfile entries whose nested tarball spec was overridden to a registry version', () => {
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        'node_modules/widget': { version: '1.0.0', resolved: 'https://registry.npmjs.org/widget/-/widget-1.0.0.tgz' },
+      },
+    };
+    const sibling = { dependencies: { widget: 'vendor/patched/widget-1.0.0.tgz' } };
+    assert.deepEqual(analyzer.extractLockfilePackages(lock, sibling), [{ name: 'widget', version: '1.0.0' }]);
   });
 
   it('still checks registry deps when a sibling declares nested tarballs for other names', () => {
