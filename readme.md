@@ -89,6 +89,8 @@ Install the [OWASP CVE Lite CLI](https://github.com/OWASP/cve-lite-cli) separate
 cve-lite advisories sync --output /absolute/path/to/advisories.db
 ```
 
+On Windows, Vettr uses OpenClaw's Node runtime to launch the globally installed npm package from the directory on `PATH` that contains its shim; that runtime must also meet the CLI's Node requirement.
+
 Set `"cveLiteDbPath": "/absolute/path/to/advisories.db"` in the `skill-vettr` config. Refresh the snapshot periodically with the same command; Vettr never downloads or updates it during a scan. The report records coverage, the CLI version and the advisory database SHA-256. An unavailable, failed or partial scan does not mean the skill has no vulnerabilities.
 
 The scanner uses npm lockfiles, `pnpm-lock.yaml`, `yarn.lock` and text `bun.lock`, or falls back to exact dependency versions in `package.json` when no lockfile is present. Manifest ranges are not resolved online and are reported as incomplete coverage. Findings identify direct or transitive packages and include remediation guidance; Vettr does not run fixes or install dependencies. Critical vulnerabilities block installation, high/medium/unknown are warnings, and low are informational. Warnings and informational findings contribute to the usual risk score.

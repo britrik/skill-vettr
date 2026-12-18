@@ -1,4 +1,5 @@
 import { execFile as execFileCallback } from 'node:child_process';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFileCallback);
@@ -24,10 +25,19 @@ const COMMAND_TIMEOUTS: Record<string, number> = {
 export async function execSafe(
   command: string,
   args: string[],
-  opts: { cwd?: string; timeout?: number; env?: Record<string, string>; acceptedExitCodes?: number[] } = {},
+  opts: {
+    cwd?: string; timeout?: number; env?: Record<string, string>;
+    acceptedExitCodes?: number[]; cveLiteEntrypoint?: string;
+  } = {},
 ): Promise<ExecResult> {
   if (!ALLOWED_COMMANDS.has(command)) {
     throw new Error(`Command "${command}" is not permitted`);
+  }
+
+  const entrypoint = opts.cveLiteEntrypoint;
+  if (entrypoint !== undefined && (command !== 'cve-lite' || !path.isAbsolute(entrypoint)
+      || path.basename(entrypoint) !== 'index.js' || entrypoint.includes('\0'))) {
+    throw new Error('Invalid CVE Lite entrypoint');
   }
 
   for (const arg of args) {
@@ -46,7 +56,7 @@ export async function execSafe(
   const timeout = opts.timeout ?? COMMAND_TIMEOUTS[command] ?? 30_000;
 
   try {
-    const result = await execFileAsync(command, args, {
+    const result = await execFileAsync(entrypoint ? process.execPath : command, entrypoint ? [entrypoint, ...args] : args, {
       cwd: opts.cwd,
       timeout,
       maxBuffer: 10 * 1024 * 1024,

@@ -5,7 +5,7 @@ import os from 'node:os';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { VettrEngine } from '../vettr-engine.js';
-import { CveLiteAnalyzer } from '../analyzers/cve-lite-analyzer.js';
+import { CveLiteAnalyzer, runCveLite } from '../analyzers/cve-lite-analyzer.js';
 import { SemgrepAnalyzer } from '../analyzers/semgrep-analyzer.js';
 import { VettingConfig, ToolsInterface } from '../types.js';
 
@@ -347,6 +347,23 @@ describe('VettrEngine with CVE Lite', () => {
     recommendedAction,
   });
   const dbFile = () => path.join(tempFixturesDir, 'cve-lite-advisories.db');
+
+  it('launches the Windows global npm package without executing the shim', async () => {
+    const prefix = path.join(tempFixturesDir, 'npm-prefix');
+    const dist = path.join(prefix, 'node_modules', 'cve-lite-cli', 'dist');
+    await fs.mkdir(dist, { recursive: true });
+    await fs.writeFile(path.join(prefix, 'cve-lite.cmd'), 'unused shim');
+    await fs.writeFile(path.join(dist, 'index.js'), 'console.log(JSON.stringify(process.argv.slice(2))); process.exitCode = 1;');
+    const oldPath = process.env.PATH;
+    try {
+      process.env.PATH = prefix;
+      const result = await runCveLite(tempFixturesDir, dbFile(), 5_000, 'win32');
+      assert.deepEqual(JSON.parse(result), ['.', '--offline', '--offline-db', dbFile(), '--json', '--output', '-', '--allow-empty']);
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+    }
+  });
 
   it('maps direct and transitive lockfile vulnerabilities with fixes and excludes MAL advisories', async () => {
     const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
