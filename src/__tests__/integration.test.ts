@@ -519,6 +519,38 @@ describe('VettrEngine with CVE Lite', () => {
     ]);
     assert.equal(report.riskScore, 14);
   });
+
+  it('scans exact manifest aliases as registry packages without dropping colliding versions', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-exact-aliases');
+    await fs.mkdir(skillDir);
+    await fs.writeFile(dbFile(), 'test snapshot');
+    await fs.writeFile(path.join(skillDir, 'package.json'), JSON.stringify({
+      dependencies: { alias: 'npm:@scope/real@1.0.0', shadowed: 'npm:@scope/real@9.0.0' },
+      optionalDependencies: { shadowed: 'npm:@scope/real@2.0.0' },
+      devDependencies: { range: 'npm:@scope/real@^3.0.0' },
+    }));
+    const versions: string[] = [];
+    const analyzer = new CveLiteAnalyzer(async (dir) => {
+      const staged = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf8'));
+      const version = staged.dependencies?.['@scope/real'];
+      if (!version) {
+        assert.deepEqual(staged.dependencies, {});
+        assert.deepEqual(staged.optionalDependencies, {});
+        assert.equal(staged.devDependencies.range, 'npm:@scope/real@^3.0.0');
+        return scanReport('package-json', [], { skippedDependencies: ['devDependencies:range@npm:@scope/real@^3.0.0'] });
+      }
+      versions.push(version);
+      return scanReport('package-json', [
+        finding('@scope/real', 'direct', [advisory('GHSA-alias', 'medium')], 'Upgrade registry target.', version),
+      ]);
+    });
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(versions, ['1.0.0', '2.0.0']);
+    assert.equal(report.metadata.cveLite?.status, 'partial');
+    assert.equal(report.findings.filter((f) => f.source === 'cve-lite').length, 2);
+  });
 });
 
 describe('VettrEngine with the OpenSSF malicious-packages index', () => {
