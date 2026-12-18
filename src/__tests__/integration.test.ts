@@ -493,6 +493,32 @@ describe('VettrEngine with CVE Lite', () => {
     }).vetSkill(skillDir, tools);
     assert.equal(report.metadata.cveLite?.status, 'completed');
   });
+
+  it('scores a locked workspace vulnerability once and keeps unmatched manifest hits', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-shared-lock');
+    const member = path.join(skillDir, 'packages', 'member');
+    await fs.mkdir(member, { recursive: true });
+    await fs.writeFile(dbFile(), 'test snapshot');
+    await fs.writeFile(path.join(skillDir, 'package.json'), '{"workspaces":["packages/*"]}');
+    await fs.writeFile(path.join(skillDir, 'package-lock.json'), JSON.stringify({
+      lockfileVersion: 3,
+      packages: { '': { workspaces: ['packages/*'] }, 'packages/member': { dependencies: { pinned: '1.0.0' } },
+        'node_modules/pinned': { version: '1.0.0' } },
+    }));
+    await fs.writeFile(path.join(member, 'package.json'), '{"dependencies":{"pinned":"1.0.0","other":"1.0.0"}}');
+    const hit = finding('pinned', 'direct', [advisory('GHSA-one', 'medium')], 'Upgrade pinned.');
+    const analyzer = new CveLiteAnalyzer(async (dir) => (await fs.readdir(dir)).includes('package-lock.json')
+      ? scanReport('package-lock', [hit])
+      : scanReport('package-json', [hit, finding('other', 'direct', [advisory('GHSA-two', 'low')], 'Upgrade other.')]));
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(report.findings.filter((f) => f.source === 'cve-lite').map(({ file, evidence }) => [file, evidence]), [
+      [path.join(skillDir, 'package-lock.json'), 'GHSA-one'],
+      [path.join(member, 'package.json'), 'GHSA-two'],
+    ]);
+    assert.equal(report.riskScore, 14);
+  });
 });
 
 describe('VettrEngine with the OpenSSF malicious-packages index', () => {
