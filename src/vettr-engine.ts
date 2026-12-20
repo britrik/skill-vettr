@@ -19,7 +19,7 @@ import { PatternAnalyzer } from './analyzers/pattern-analyzer.js';
 import { SemgrepAnalyzer } from './analyzers/semgrep-analyzer.js';
 import { MetadataAnalyzer } from './analyzers/metadata-analyzer.js';
 import { DependencyAnalyzer } from './analyzers/dependency-analyzer.js';
-import { OsvClient, OsvQuery, checkPackagesOnOsv } from './utils/osv-client.js';
+import { OsvCheckResult, OsvClient, OsvQuery, checkPackagesOnOsv } from './utils/osv-client.js';
 import { CodeFile, RootManifest, TypeAwareAnalyzer } from './analyzers/type-aware-analyzer.js';
 import { sanitisePath, getAllowedRoots, truncateEvidence } from './utils/sanitise.js';
 import { parseVettrignore, isExcluded } from './utils/vettrignore.js';
@@ -251,9 +251,23 @@ export class VettrEngine {
         cveLiteInputs.delete(path.join(path.dirname(file), 'npm-shrinkwrap.json'));
       }
     }
-    const osvInfo = await this.checkOsv(osvQueriesByFile, findings);
+    const { result: osvResult, info: osvInfo } = await this.checkOsv([...osvQueriesByFile.values()].flat());
     const cveLite = cveLiteDbPath ? await this.cveLiteAnalyzer.analyze(cveLiteInputs, cveLiteDbPath) : undefined;
+    const cveLiteStatus = cveLite?.info.status;
+    this.addOsvFindings(osvResult, osvQueriesByFile, findings,
+      cveLiteStatus === 'completed' || cveLiteStatus === 'partial');
     findings.push(...(cveLite?.findings ?? []));
+    if (cveLiteStatus === 'unavailable' || cveLiteStatus === 'error') {
+      findings.push({
+        id: crypto.randomBytes(8).toString('hex'),
+        severity: 'WARNING',
+        category: 'DEPENDENCY_RISK',
+        source: 'cve-lite',
+        message: 'Configured CVE Lite scan did not run successfully',
+        file: resolvedPath,
+        evidence: cveLite?.info.reason ?? cveLiteStatus,
+      });
+    }
 
     findings.push(...this.typeAwareAnalyzer.analyze({
       rootDir: resolvedPath,
@@ -296,27 +310,33 @@ export class VettrEngine {
     };
   }
 
-  /** Batch-query OSV for OpenSSF MAL advisories and, without CVE Lite, basic vulnerability notices. */
-  private async checkOsv(queriesByFile: Map<string, OsvQuery[]>, findings: Finding[]): Promise<OsvScanInfo> {
-    const all = [...queriesByFile.values()].flat();
+  private async checkOsv(all: OsvQuery[]): Promise<{ result: OsvCheckResult; info: OsvScanInfo }> {
     const offline = this.config.osvOffline === true || process.env.SKILL_VETTR_OFFLINE === '1';
     const result = await checkPackagesOnOsv(all, {
       client: this.osvClient,
       offline,
     });
+    return {
+      result,
+      info: {
+        source: result.source,
+        queried: new Set(all.map((q) => `${q.name}@${q.version}`)).size,
+        ...(result.reason ? { reason: truncateEvidence(result.reason, 200) } : {}),
+      },
+    };
+  }
+
+  private addOsvFindings(
+    result: OsvCheckResult, queriesByFile: Map<string, OsvQuery[]>, findings: Finding[], cveLiteRan: boolean,
+  ): void {
     for (const [file, queries] of queriesByFile) {
       const keys = new Set(queries.map((q) => `${q.name}@${q.version}`));
       const inFile = (h: OsvQuery) => keys.has(`${h.name}@${h.version}`);
       findings.push(...this.dependencyAnalyzer.osvFindings({
         ...result,
-        hits: result.hits.filter(inFile).map((hit) => this.config.cveLiteDbPath ? { ...hit, otherIds: [] } : hit),
+        hits: result.hits.filter(inFile).map((hit) => cveLiteRan ? { ...hit, otherIds: [] } : hit),
       }, file));
     }
-    return {
-      source: result.source,
-      queried: new Set(all.map((q) => `${q.name}@${q.version}`)).size,
-      ...(result.reason ? { reason: truncateEvidence(result.reason, 200) } : {}),
-    };
   }
 
   private async loadMaliciousDb(): Promise<{ db: MaliciousPackagesIndex | null; info: MaliciousPackagesDbInfo }> {

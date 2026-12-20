@@ -446,6 +446,7 @@ describe('VettrEngine with CVE Lite', () => {
       ...config, cveLiteDbPath: path.join(tempFixturesDir, 'absent.db'),
     }, { cveLiteAnalyzer: analyzer }).vetSkill(skillDir, tools);
     assert.equal(unavailable.metadata.cveLite?.status, 'unavailable');
+    assert.ok(unavailable.findings.some((f) => f.source === 'cve-lite' && f.severity === 'WARNING'));
     await fs.writeFile(dbFile(), 'test snapshot');
     const partial = await new VettrEngine({
       ...config, cveLiteDbPath: dbFile(),
@@ -457,6 +458,18 @@ describe('VettrEngine with CVE Lite', () => {
     await fs.mkdir(empty);
     const noTargets = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }).vetSkill(empty, tools);
     assert.equal(noTargets.metadata.cveLite?.status, 'no-targets');
+  });
+
+  it('keeps OSV vulnerability notices when the configured CVE Lite scan fails', async () => {
+    const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const report = await new VettrEngine({ ...config, osvOffline: false, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: new CveLiteAnalyzer(async () => 'invalid JSON'),
+      osvClient: { queryBatch: async (queries) => queries.map(() => [{ id: 'GHSA-retained' }]) },
+    }).vetSkill(skillDir, tools);
+    assert.equal(report.metadata.cveLite?.status, 'error');
+    assert.ok(report.findings.some((f) => f.source === 'cve-lite' && f.severity === 'WARNING'));
+    assert.ok(report.findings.some((f) => f.severity === 'INFO' && f.evidence.includes('GHSA-retained')));
   });
 
   it('does not stage shadowed or ignored lockfiles', async () => {
