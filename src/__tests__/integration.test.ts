@@ -514,11 +514,11 @@ describe('VettrEngine with CVE Lite', () => {
     const skillDir = path.join(tempFixturesDir, 'cve-workspace-boundary');
     await fs.mkdir(skillDir);
     await fs.writeFile(dbFile(), 'test snapshot');
-    const packages = ['packages/*', '../outside', '..\\outside', '/absolute', 'C:\\absolute', '! ../outside'];
+    const packages = ['packages/*', '!packages/private', '../outside', '..\\outside', '/absolute', 'C:\\absolute', '! ../outside'];
     await fs.writeFile(path.join(skillDir, 'package.json'), JSON.stringify({ workspaces: { packages } }));
     const analyzer = new CveLiteAnalyzer(async (dir) => {
       const staged = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf8'));
-      assert.deepEqual(staged.workspaces.packages, ['packages/*']);
+      assert.deepEqual(staged.workspaces.packages, ['packages/*', '!packages/private']);
       return scanReport('package-json', []);
     });
     const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
