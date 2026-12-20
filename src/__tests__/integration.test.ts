@@ -637,6 +637,57 @@ describe('VettrEngine with CVE Lite', () => {
     assert.equal(scan.info.status, 'completed');
     assert.equal(scan.findings.length, 1);
   });
+
+  it('distinguishes missing executables and relative database paths', async () => {
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const inputs = new Map([['/skill/package.json', '{}']]);
+    let launches = 0;
+    const analyzer = new CveLiteAnalyzer(async () => {
+      launches++;
+      throw new Error('test missing scanner', { cause: { code: 'ENOENT' } });
+    });
+    const missing = await analyzer.analyze(inputs, dbFile());
+    assert.equal(missing.info.status, 'unavailable');
+    assert.match(missing.info.reason ?? '', /executable not found/);
+    const relative = await analyzer.analyze(inputs, 'relative.db');
+    assert.equal(relative.info.status, 'error');
+    assert.match(relative.info.reason ?? '', /path must be absolute/);
+    assert.equal(launches, 1);
+  });
+
+  it('reports a CLI version change and discards results if the advisory database changes', async () => {
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const inputs = new Map([['/skill/package.json', '{}'], ['/skill/child/package.json', '{}']]);
+    let launches = 0;
+    const differentVersions = new CveLiteAnalyzer(async () =>
+      scanReport('package-json', [], { cliVersion: `1.49.${launches++}` }));
+    const partial = await differentVersions.analyze(inputs, dbFile());
+    assert.equal(partial.info.status, 'partial');
+    assert.equal(partial.info.reason, 'CVE Lite version changed');
+
+    const changingDb = new CveLiteAnalyzer(async () => {
+      await fs.appendFile(dbFile(), ' changed');
+      return scanReport('package-json', [finding('pinned', 'direct', [advisory('GHSA-one', 'critical')], 'Upgrade pinned.')]);
+    });
+    const discarded = await changingDb.analyze(inputs, dbFile());
+    assert.equal(discarded.info.status, 'error');
+    assert.equal(discarded.info.reason, 'CVE Lite advisory DB changed during the scan');
+    assert.equal(discarded.info.advisoryDbSha256, undefined);
+    assert.deepEqual(discarded.findings, []);
+  });
+
+  it('blocks on a critical vulnerability without a malware finding', async () => {
+    const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const analyzer = new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('lodash', 'direct', [advisory('GHSA-critical', 'critical')], 'Upgrade lodash.'),
+    ]));
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(report.findings.filter((f) => f.severity === 'CRITICAL').map((f) => f.evidence), ['GHSA-critical']);
+    assert.equal(report.recommendation, 'BLOCK');
+  });
 });
 
 describe('VettrEngine with the OpenSSF malicious-packages index', () => {
