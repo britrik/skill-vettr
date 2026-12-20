@@ -625,6 +625,15 @@ describe('VettrEngine with CVE Lite', () => {
       'CVE Lite vulnerability (direct): alias@1.0.0',
     ]);
   });
+
+  it('keeps CLI findings when the lockfile cannot provide workspace metadata', async () => {
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const scan = await new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('pinned', 'direct', [advisory('GHSA-one', 'medium')], 'Upgrade pinned.'),
+    ])).analyze(new Map([['/skill/package-lock.json', 'not JSON']]), dbFile());
+    assert.equal(scan.info.status, 'completed');
+    assert.equal(scan.findings.length, 1);
+  });
 });
 
 describe('VettrEngine with the OpenSSF malicious-packages index', () => {
