@@ -489,22 +489,25 @@ describe('VettrEngine with CVE Lite', () => {
     assert.equal(report.recommendation, 'BLOCK');
   });
 
-  it('does not stage shadowed or ignored lockfiles', async () => {
+  it('does not stage a shadowed npm lockfile and rejects ignoring supported lockfiles', async () => {
     const skillDir = path.join(tempFixturesDir, 'cve-shrinkwrap');
     await fs.mkdir(skillDir);
     await fs.writeFile(dbFile(), 'test snapshot');
     await fs.writeFile(path.join(skillDir, 'package-lock.json'), '{"lockfileVersion":3,"packages":{}}');
     await fs.writeFile(path.join(skillDir, 'npm-shrinkwrap.json'), '{"lockfileVersion":3,"packages":{}}');
     await fs.writeFile(path.join(skillDir, 'yarn.lock'), '# not used');
-    await fs.writeFile(path.join(skillDir, '.vettrignore'), 'yarn.lock');
+    await fs.writeFile(path.join(skillDir, '.vettrignore'), 'npm-shrinkwrap.json\npnpm-lock.yaml\nyarn.lock\nbun.lock');
     const analyzer = new CveLiteAnalyzer(async (dir) => {
-      assert.deepEqual(await fs.readdir(dir), ['npm-shrinkwrap.json']);
+      assert.deepEqual((await fs.readdir(dir)).sort(), ['npm-shrinkwrap.json', 'yarn.lock']);
       return scanReport('npm-shrinkwrap', []);
     });
     const report = await new VettrEngine({
       ...config, cveLiteDbPath: dbFile(), trustVettrignore: true,
     }, { cveLiteAnalyzer: analyzer }).vetSkill(skillDir, tools);
     assert.equal(report.metadata.cveLite?.status, 'completed');
+    for (const lockfile of ['npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock']) {
+      assert.ok(report.findings.some((f) => f.message.includes(`would exclude ${lockfile}`)));
+    }
   });
 
   it('stages only project-relative workspace patterns', async () => {

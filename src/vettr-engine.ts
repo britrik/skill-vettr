@@ -639,7 +639,7 @@ export class VettrEngine {
   }
 }
 
-const PROTECTED_SCAN_FILES = ['SKILL.md', 'skill.md', 'package.json', 'package-lock.json'];
+const PROTECTED_SCAN_FILES = ['SKILL.md', 'skill.md', ...CVE_LITE_INPUTS];
 const OVERBROAD_PATTERNS = new Set(['', '*', '**', '**/*', '*/', '**/', '.', './', '/']);
 
 function rejectIgnorePattern(pattern: string): string | null {

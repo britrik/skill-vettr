@@ -151,7 +151,7 @@ Install Semgrep separately (tested with 1.186.0) on OpenClaw's trusted `PATH` an
 
 A `.vettrignore` file in the root of the scanned skill can exclude files or directories from analysis, for example test fixtures that contain deliberate malicious patterns.
 
-Because the scanned skill controls that file, it is **not applied by default**: the scanner reports it as a WARNING and scans everything. Set `"trustVettrignore": true` in the `skill-vettr` config only when scanning your own skill. Even then, patterns that would exclude the whole skill (`*`, `**`) or `SKILL.md` / `package.json` are rejected, and the report lists every excluded path.
+Because the scanned skill controls that file, it is **not applied by default**: the scanner reports it as a WARNING and scans everything. Set `"trustVettrignore": true` in the `skill-vettr` config only when scanning your own skill. Even then, patterns that would exclude the whole skill (`*`, `**`) or a root `SKILL.md`, `package.json`, or supported lockfile (`package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`) are rejected, and the report lists every excluded path.
 
 ### Format
 
