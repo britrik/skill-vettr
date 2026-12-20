@@ -380,8 +380,8 @@ describe('VettrEngine with CVE Lite', () => {
       return scanReport('package-lock', [
         finding('lodash', 'direct', [advisory('GHSA-p6mc-m468-83gw', 'critical', ['CVE-2020-8203'])], 'Upgrade lodash to 4.17.21+.', '4.17.15'),
         finding('minimist', 'transitive', [advisory('GHSA-27h2-hvpr-p74q', 'medium')], 'Upgrade mkdirp to pull a patched minimist.', '0.0.8'),
-        finding('only-mal', 'direct', [advisory('MAL-2026-1', 'critical')], 'Upgrade only-mal.'),
-        finding('mixed', 'transitive', [advisory('MAL-2026-2', 'critical'), advisory('GHSA-low', 'low')], 'Mixed fix.'),
+        finding('mkdirp', 'direct', [advisory('MAL-2026-400', 'critical')], 'Upgrade mkdirp.', '0.5.1'),
+        finding('mkdirp', 'transitive', [advisory('MAL-2026-400', 'critical'), advisory('GHSA-low', 'low')], 'Mixed fix.', '0.5.1'),
       ]);
     });
     const report = await new VettrEngine(
@@ -406,7 +406,7 @@ describe('VettrEngine with CVE Lite', () => {
     assert.deepEqual(hits.map(({ file, message, severity, evidence }) => [file, message, severity, evidence]), [
       [lockfile, 'CVE Lite vulnerability (direct): lodash@4.17.15', 'CRITICAL', 'CVE-2020-8203'],
       [lockfile, 'CVE Lite vulnerability (transitive): minimist@0.0.8', 'WARNING', 'GHSA-27h2-hvpr-p74q'],
-      [lockfile, 'CVE Lite vulnerability (transitive): mixed@1.0.0', 'INFO', 'GHSA-low'],
+      [lockfile, 'CVE Lite vulnerability (transitive): mkdirp@0.5.1', 'INFO', 'GHSA-low'],
     ]);
     assert.match(hits[0]?.remediation ?? '', /4\.17\.21/);
     assert.match(hits[1]?.remediation ?? '', /Upgrade mkdirp/);
@@ -460,16 +460,21 @@ describe('VettrEngine with CVE Lite', () => {
     assert.equal(noTargets.metadata.cveLite?.status, 'no-targets');
   });
 
-  it('keeps OSV vulnerability notices when the configured CVE Lite scan fails', async () => {
+  it('keeps OSV vulnerability notices when the configured CVE Lite scan fails or is incomplete', async () => {
     const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
     await fs.writeFile(dbFile(), 'test snapshot');
-    const report = await new VettrEngine({ ...config, osvOffline: false, cveLiteDbPath: dbFile() }, {
-      cveLiteAnalyzer: new CveLiteAnalyzer(async () => 'invalid JSON'),
-      osvClient: { queryBatch: async (queries) => queries.map(() => [{ id: 'GHSA-retained' }]) },
-    }).vetSkill(skillDir, tools);
-    assert.equal(report.metadata.cveLite?.status, 'error');
-    assert.ok(report.findings.some((f) => f.source === 'cve-lite' && f.severity === 'WARNING'));
-    assert.ok(report.findings.some((f) => f.severity === 'INFO' && f.evidence.includes('GHSA-retained')));
+    for (const [output, status] of [
+      ['invalid JSON', 'error'],
+      [scanReport('package-lock', [], { complete: false }), 'partial'],
+    ] as const) {
+      const report = await new VettrEngine({ ...config, osvOffline: false, cveLiteDbPath: dbFile() }, {
+        cveLiteAnalyzer: new CveLiteAnalyzer(async () => output),
+        osvClient: { queryBatch: async (queries) => queries.map(() => [{ id: 'GHSA-retained' }]) },
+      }).vetSkill(skillDir, tools);
+      assert.equal(report.metadata.cveLite?.status, status);
+      assert.equal(report.findings.some((f) => f.source === 'cve-lite' && f.severity === 'WARNING'), status === 'error');
+      assert.ok(report.findings.some((f) => f.severity === 'INFO' && f.evidence.includes('GHSA-retained')));
+    }
   });
 
   it('falls back to separately labeled malware findings when no other malware check ran', async () => {
@@ -487,6 +492,12 @@ describe('VettrEngine with CVE Lite', () => {
       ['CRITICAL', 'MAL-2026-1'], ['INFO', 'GHSA-low'],
     ]);
     assert.equal(report.recommendation, 'BLOCK');
+    const online = await new VettrEngine({ ...config, osvOffline: false, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+      osvClient: { queryBatch: async (queries) => queries.map(() => []) },
+    }).vetSkill(skillDir, tools);
+    assert.equal(online.metadata.osv?.source, 'osv');
+    assert.ok(online.findings.some((f) => f.source === 'cve-lite' && f.evidence === 'MAL-2026-1'));
   });
 
   it('does not stage a shadowed npm lockfile and rejects ignoring supported lockfiles', async () => {

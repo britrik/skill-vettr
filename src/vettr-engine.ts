@@ -252,13 +252,14 @@ export class VettrEngine {
       }
     }
     const { result: osvResult, info: osvInfo } = await this.checkOsv([...osvQueriesByFile.values()].flat());
-    const malwareCovered = !!maliciousDb || (osvInfo.source === 'osv' && osvInfo.queried > 0);
-    const cveLite = cveLiteDbPath ? await this.cveLiteAnalyzer.analyze(cveLiteInputs, cveLiteDbPath, {
-      includeMalware: !malwareCovered,
-    }) : undefined;
+    const osvMalware = new Map(osvResult.hits.filter((hit) => hit.malIds.length)
+      .map((hit) => [`${hit.name}@${hit.version}`, new Set(hit.malIds)]));
+    const cveLite = cveLiteDbPath ? await this.cveLiteAnalyzer.analyze(
+      cveLiteInputs, cveLiteDbPath, (name, version) => osvMalware.get(`${name}@${version}`),
+    ) : undefined;
     const cveLiteStatus = cveLite?.info.status;
     this.addOsvFindings(osvResult, osvQueriesByFile, findings,
-      cveLiteStatus === 'completed' || cveLiteStatus === 'partial');
+      cveLiteStatus === 'completed');
     findings.push(...(cveLite?.findings ?? []));
     if (cveLiteStatus === 'unavailable' || cveLiteStatus === 'error') {
       findings.push({
