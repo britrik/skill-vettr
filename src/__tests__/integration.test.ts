@@ -477,6 +477,39 @@ describe('VettrEngine with CVE Lite', () => {
     }
   });
 
+  it('does not double-score OSV advisories already found by a partial CVE Lite scan', async () => {
+    const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const duplicateIds = ['GHSA-overlap', 'CVE-2020-8203', 'OSV-alias'];
+    const analyzer = new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('lodash', 'direct', [
+        advisory(duplicateIds[0]!, 'medium', duplicateIds.slice(1)),
+      ], 'Upgrade lodash.', '4.17.15'),
+    ], { complete: false }));
+    const vet = (includeUnmatched: boolean) => new VettrEngine({
+      ...config, osvOffline: false, maxRiskScore: 13, cveLiteDbPath: dbFile(),
+    }, {
+      cveLiteAnalyzer: analyzer,
+      osvClient: { queryBatch: async (queries) => queries.map(({ name }) => {
+        if (name === 'lodash') return [...duplicateIds, ...(includeUnmatched ? ['GHSA-retained'] : [])].map((id) => ({ id }));
+        return name === 'minimist' && includeUnmatched ? [{ id: duplicateIds[0]! }] : [];
+      }) },
+    }).vetSkill(skillDir, tools);
+
+    const report = await vet(false);
+    assert.equal(report.metadata.cveLite?.status, 'partial');
+    assert.equal(report.metadata.osv?.source, 'osv');
+    assert.deepEqual(report.findings.map((f) => f.evidence), ['CVE-2020-8203']);
+    assert.equal(report.riskScore, 12);
+    assert.equal(report.recommendation, 'INSTALL');
+
+    const withUnmatched = await vet(true);
+    const notices = withUnmatched.findings.filter((f) => f.message.includes('non-malware OSV advisories'));
+    assert.deepEqual(new Set(notices.map((f) => f.evidence)), new Set([
+      'lodash@4.17.15 (GHSA-retained)', 'minimist@0.0.8 (GHSA-overlap)',
+    ]));
+  });
+
   it('falls back to separately labeled malware findings when no other malware check ran', async () => {
     const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
     await fs.writeFile(dbFile(), 'test snapshot');

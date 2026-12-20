@@ -259,7 +259,7 @@ export class VettrEngine {
     ) : undefined;
     const cveLiteStatus = cveLite?.info.status;
     this.addOsvFindings(osvResult, osvQueriesByFile, findings,
-      cveLiteStatus === 'completed');
+      cveLiteStatus === 'completed', cveLite?.advisoriesByPackageVersion);
     findings.push(...(cveLite?.findings ?? []));
     if (cveLiteStatus === 'unavailable' || cveLiteStatus === 'error') {
       findings.push({
@@ -331,14 +331,19 @@ export class VettrEngine {
   }
 
   private addOsvFindings(
-    result: OsvCheckResult, queriesByFile: Map<string, OsvQuery[]>, findings: Finding[], cveLiteRan: boolean,
+    result: OsvCheckResult, queriesByFile: Map<string, OsvQuery[]>, findings: Finding[], cveLiteCompleted: boolean,
+    advisoriesByPackageVersion?: ReadonlyMap<string, ReadonlySet<string>>,
   ): void {
     for (const [file, queries] of queriesByFile) {
       const keys = new Set(queries.map((q) => `${q.name}@${q.version}`));
       const inFile = (h: OsvQuery) => keys.has(`${h.name}@${h.version}`);
       findings.push(...this.dependencyAnalyzer.osvFindings({
         ...result,
-        hits: result.hits.filter(inFile).map((hit) => cveLiteRan ? { ...hit, otherIds: [] } : hit),
+        hits: result.hits.filter(inFile).map((hit) => {
+          if (cveLiteCompleted) return { ...hit, otherIds: [] };
+          const reported = advisoriesByPackageVersion?.get(`${hit.name}@${hit.version}`);
+          return reported ? { ...hit, otherIds: hit.otherIds.filter((id) => !reported.has(id)) } : hit;
+        }),
       }, file));
     }
   }
