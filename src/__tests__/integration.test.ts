@@ -663,7 +663,25 @@ describe('VettrEngine with CVE Lite', () => {
     const relative = await analyzer.analyze(inputs, 'relative.db');
     assert.equal(relative.info.status, 'error');
     assert.match(relative.info.reason ?? '', /path must be absolute/);
+    const unsupported = await analyzer.analyze(inputs, path.join(tempFixturesDir, 'snapshot[1].db'));
+    assert.equal(unsupported.info.status, 'error');
+    assert.match(unsupported.info.reason ?? '', /characters not allowed/);
     assert.equal(launches, 1);
+  });
+
+  it('keeps an explicit deadline reason if time expires between alias scans', async (t) => {
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const now = Date.now();
+    const clock = t.mock.method(Date, 'now', () => now);
+    const analyzer = new CveLiteAnalyzer(async () => {
+      clock.mock.mockImplementation(() => now + 60_001);
+      return scanReport('package-json', []);
+    });
+    const scan = await analyzer.analyze(new Map([
+      ['/skill/package.json', '{"dependencies":{"helper":"npm:real@1.0.0"}}'],
+    ]), dbFile());
+    assert.equal(scan.info.status, 'error');
+    assert.equal(scan.info.reason, 'CVE Lite scan time limit reached');
   });
 
   it('reports a CLI version change and discards results if the advisory database changes', async () => {
