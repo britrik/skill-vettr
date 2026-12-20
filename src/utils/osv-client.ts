@@ -129,19 +129,15 @@ export interface OsvHit extends OsvQuery {
 export interface OsvCheckResult {
   source: 'osv' | 'offline';
   hits: OsvHit[];
-  /** Why the offline fallback was used, if it was. */
+  /** Why the lookup did not run or failed. */
   reason?: string;
-  /** Queries answered by the built-in fallback list (only set when source is 'offline'). */
-  fallbackHits: OsvQuery[];
 }
 
 export interface OsvCheckOptions {
   client?: OsvClient;
-  /** Skip the network entirely and use only the built-in fallback list. */
+  /** Skip the network entirely. */
   offline?: boolean;
   chunkSize?: number;
-  /** Package names flagged without network access. */
-  fallbackNames?: ReadonlySet<string>;
 }
 
 export function isMalAdvisory(id: string): boolean {
@@ -158,7 +154,7 @@ export function chunk<T>(items: T[], size: number): T[][] {
 
 /**
  * Look up packages on OSV in batches. Never throws: if offline mode is set or any batch fails
- * (network error, timeout, non-2xx, bad payload) the whole result falls back to the built-in list.
+ * (network error, timeout, non-2xx, bad payload) no hits are returned.
  */
 export async function checkPackagesOnOsv(queries: OsvQuery[], opts: OsvCheckOptions = {}): Promise<OsvCheckResult> {
   const unique = new Map<string, OsvQuery>();
@@ -169,11 +165,10 @@ export async function checkPackagesOnOsv(queries: OsvQuery[], opts: OsvCheckOpti
     source: 'offline',
     hits: [],
     reason,
-    fallbackHits: list.filter((q) => opts.fallbackNames?.has(q.name)),
   });
 
   if (opts.offline) return offline('offline mode');
-  if (list.length === 0) return { source: 'osv', hits: [], fallbackHits: [] };
+  if (list.length === 0) return { source: 'osv', hits: [] };
 
   const client = opts.client ?? createOsvClient();
   const hits: OsvHit[] = [];
@@ -191,5 +186,5 @@ export async function checkPackagesOnOsv(queries: OsvQuery[], opts: OsvCheckOpti
   } catch (err) {
     return offline(err instanceof Error ? err.message : String(err));
   }
-  return { source: 'osv', hits, fallbackHits: [] };
+  return { source: 'osv', hits };
 }

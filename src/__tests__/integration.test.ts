@@ -5,6 +5,7 @@ import os from 'node:os';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { VettrEngine } from '../vettr-engine.js';
+import { CveLiteAnalyzer, runCveLite } from '../analyzers/cve-lite-analyzer.js';
 import { SemgrepAnalyzer } from '../analyzers/semgrep-analyzer.js';
 import { VettingConfig, ToolsInterface } from '../types.js';
 
@@ -327,6 +328,430 @@ describe('VettrEngine integration', () => {
   });
 });
 
+describe('VettrEngine with CVE Lite', () => {
+  const advisory = (id: string, severity: string, aliases: string[] = []) => ({ id, severity, aliases });
+  const scanReport = (source: string, findings: unknown[], extra = {}) => JSON.stringify({
+    source,
+    cliVersion: '1.49.0',
+    effectiveOptions: { offline: true },
+    complete: true,
+    skippedDependencies: [],
+    findings,
+    ...extra,
+  });
+  const finding = (name: string, relationship: string, vulnerabilities: unknown[], recommendedAction: string, version = '1.0.0') => ({
+    package: name,
+    version,
+    relationship,
+    vulnerabilities,
+    recommendedAction,
+  });
+  const dbFile = () => path.join(tempFixturesDir, 'cve-lite-advisories.db');
+
+  it('launches the Windows global npm package without executing the shim', async () => {
+    const prefix = path.join(tempFixturesDir, 'npm-prefix');
+    const dist = path.join(prefix, 'node_modules', 'cve-lite-cli', 'dist');
+    await fs.mkdir(dist, { recursive: true });
+    await fs.writeFile(path.join(prefix, 'cve-lite.cmd'), 'unused shim');
+    await fs.writeFile(path.join(dist, 'index.js'), 'console.log(JSON.stringify(process.argv.slice(2))); process.exitCode = 1;');
+    const oldPath = process.env.PATH;
+    try {
+      process.env.PATH = prefix;
+      const result = await runCveLite(tempFixturesDir, dbFile(), 5_000, 'win32');
+      assert.deepEqual(JSON.parse(result), ['.', '--offline', '--offline-db', dbFile(), '--json', '--output', '-', '--allow-empty']);
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+    }
+  });
+
+  it('maps direct and transitive lockfile vulnerabilities with fixes and excludes MAL advisories', async () => {
+    const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
+    const lockfile = path.join(skillDir, 'package-lock.json');
+    await fs.writeFile(dbFile(), 'test snapshot');
+    await fs.writeFile(path.join(skillDir, '.npmrc'), 'registry=https://example.com/');
+    await fs.writeFile(path.join(skillDir, 'cve-lite.config.json'), '{}');
+    let stagedDir: string | undefined;
+    const analyzer = new CveLiteAnalyzer(async (dir, db) => {
+      stagedDir = dir;
+      assert.equal(db, dbFile());
+      assert.deepEqual((await fs.readdir(dir)).sort(), ['package-lock.json', 'package.json']);
+      assert.equal(await fs.readFile(path.join(dir, 'package-lock.json'), 'utf8'), await fs.readFile(lockfile, 'utf8'));
+      return scanReport('package-lock', [
+        finding('lodash', 'direct', [advisory('GHSA-p6mc-m468-83gw', 'critical', ['CVE-2020-8203'])], 'Upgrade lodash to 4.17.21+.', '4.17.15'),
+        finding('minimist', 'transitive', [advisory('GHSA-27h2-hvpr-p74q', 'medium')], 'Upgrade mkdirp to pull a patched minimist.', '0.0.8'),
+        finding('mkdirp', 'direct', [advisory('MAL-2026-400', 'critical')], 'Upgrade mkdirp.', '0.5.1'),
+        finding('mkdirp', 'transitive', [advisory('MAL-2026-400', 'critical'), advisory('GHSA-low', 'low')], 'Mixed fix.', '0.5.1'),
+      ]);
+    });
+    const report = await new VettrEngine(
+      { ...config, osvOffline: false, cveLiteDbPath: dbFile() },
+      {
+        cveLiteAnalyzer: analyzer,
+        osvClient: {
+          queryBatch: async (queries) => queries.map(({ name }) => name === 'mkdirp'
+            ? [{ id: 'MAL-2026-400' }, { id: 'GHSA-suppressed' }]
+            : []),
+        },
+      },
+    ).vetSkill(skillDir, tools);
+
+    assert.equal(report.metadata.cveLite?.status, 'completed');
+    assert.equal(report.metadata.cveLite?.cliVersion, '1.49.0');
+    assert.match(report.metadata.cveLite?.advisoryDbSha256 ?? '', /^[a-f0-9]{64}$/);
+    assert.equal(report.recommendation, 'BLOCK');
+    assert.ok(report.findings.some((f) => f.message.includes('MAL-2026-400') && f.severity === 'CRITICAL'));
+    assert.ok(!report.findings.some((f) => f.message.includes('non-malware OSV advisories')));
+    const hits = report.findings.filter((f) => f.source === 'cve-lite');
+    assert.deepEqual(hits.map(({ file, message, severity, evidence }) => [file, message, severity, evidence]), [
+      [lockfile, 'CVE Lite vulnerability (direct): lodash@4.17.15', 'CRITICAL', 'CVE-2020-8203'],
+      [lockfile, 'CVE Lite vulnerability (transitive): minimist@0.0.8', 'WARNING', 'GHSA-27h2-hvpr-p74q'],
+      [lockfile, 'CVE Lite vulnerability (transitive): mkdirp@0.5.1', 'INFO', 'GHSA-low'],
+    ]);
+    assert.match(hits[0]?.remediation ?? '', /4\.17\.21/);
+    assert.match(hits[1]?.remediation ?? '', /Upgrade mkdirp/);
+    assert.match(hits[2]?.remediation ?? '', /listed advisory/);
+    await assert.rejects(fs.stat(stagedDir!), { code: 'ENOENT' });
+  });
+
+  it('reports skipped manifest ranges and retains valid hits when another project fails', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-partial');
+    const child = path.join(skillDir, 'child');
+    await fs.mkdir(child, { recursive: true });
+    await fs.writeFile(dbFile(), 'test snapshot');
+    await fs.writeFile(path.join(skillDir, 'package.json'), '{"dependencies":{"pinned":"1.0.0","range":"^2.0.0"}}');
+    await fs.writeFile(path.join(child, 'package.json'), '{"dependencies":{"broken":"2.0.0"}}');
+    const analyzer = new CveLiteAnalyzer(async (dir) => {
+      if ((await fs.readFile(path.join(dir, 'package.json'), 'utf8')).includes('broken')) return 'not JSON';
+      return scanReport('package-json', [
+        finding('pinned', 'direct', [advisory('GHSA-unknown', 'unknown')], 'Review upstream.'),
+      ], { skippedDependencies: ['dependencies:range@^2.0.0'] });
+    });
+    const report = await new VettrEngine(
+      { ...config, cveLiteDbPath: dbFile() }, { cveLiteAnalyzer: analyzer },
+    ).vetSkill(skillDir, tools);
+    assert.equal(report.metadata.cveLite?.status, 'partial');
+    assert.equal(report.metadata.cveLite?.projectsScanned, 1);
+    assert.equal(report.metadata.cveLite?.projectsTotal, 2);
+    assert.equal(report.findings.find((f) => f.source === 'cve-lite')?.file, path.join(skillDir, 'package.json'));
+    assert.equal(report.findings.find((f) => f.source === 'cve-lite')?.severity, 'WARNING');
+  });
+
+  it('distinguishes incomplete manifests, missing databases, and no targets', async () => {
+    const skillDir = path.join(tempFixturesDir, 'safe-skill');
+    const analyzer = new CveLiteAnalyzer(async () => scanReport('package-json', [], {
+      skippedDependencies: ['dependencies:lodash@^4.17.21'],
+    }));
+    const unavailable = await new VettrEngine({
+      ...config, cveLiteDbPath: path.join(tempFixturesDir, 'absent.db'),
+    }, { cveLiteAnalyzer: analyzer }).vetSkill(skillDir, tools);
+    assert.equal(unavailable.metadata.cveLite?.status, 'unavailable');
+    assert.ok(unavailable.findings.some((f) => f.source === 'cve-lite' && f.severity === 'WARNING'));
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const partial = await new VettrEngine({
+      ...config, cveLiteDbPath: dbFile(),
+    }, { cveLiteAnalyzer: analyzer }).vetSkill(skillDir, tools);
+    assert.equal(partial.metadata.cveLite?.status, 'partial');
+    assert.match(partial.metadata.cveLite?.reason ?? '', /incomplete dependency coverage/);
+
+    const empty = path.join(tempFixturesDir, 'empty-cve-skill');
+    await fs.mkdir(empty);
+    const noTargets = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }).vetSkill(empty, tools);
+    assert.equal(noTargets.metadata.cveLite?.status, 'no-targets');
+  });
+
+  it('keeps OSV vulnerability notices when the configured CVE Lite scan fails or is incomplete', async () => {
+    const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
+    await fs.writeFile(dbFile(), 'test snapshot');
+    for (const [output, status] of [
+      ['invalid JSON', 'error'],
+      [scanReport('package-lock', [], { complete: false }), 'partial'],
+    ] as const) {
+      const report = await new VettrEngine({ ...config, osvOffline: false, cveLiteDbPath: dbFile() }, {
+        cveLiteAnalyzer: new CveLiteAnalyzer(async () => output),
+        osvClient: { queryBatch: async (queries) => queries.map(() => [{ id: 'GHSA-retained' }]) },
+      }).vetSkill(skillDir, tools);
+      assert.equal(report.metadata.cveLite?.status, status);
+      assert.equal(report.findings.some((f) => f.source === 'cve-lite' && f.severity === 'WARNING'), status === 'error');
+      assert.ok(report.findings.some((f) => f.severity === 'INFO' && f.evidence.includes('GHSA-retained')));
+    }
+  });
+
+  it('does not double-score OSV advisories already found by a partial CVE Lite scan', async () => {
+    const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const duplicateIds = ['GHSA-overlap', 'CVE-2020-8203', 'OSV-alias'];
+    const analyzer = new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('lodash', 'direct', [
+        advisory(duplicateIds[0]!, 'medium', duplicateIds.slice(1)),
+      ], 'Upgrade lodash.', '4.17.15'),
+    ], { complete: false }));
+    const vet = (includeUnmatched: boolean) => new VettrEngine({
+      ...config, osvOffline: false, maxRiskScore: 13, cveLiteDbPath: dbFile(),
+    }, {
+      cveLiteAnalyzer: analyzer,
+      osvClient: { queryBatch: async (queries) => queries.map(({ name }) => {
+        if (name === 'lodash') return [...duplicateIds, ...(includeUnmatched ? ['GHSA-retained'] : [])].map((id) => ({ id }));
+        return name === 'minimist' && includeUnmatched ? [{ id: duplicateIds[0]! }] : [];
+      }) },
+    }).vetSkill(skillDir, tools);
+
+    const report = await vet(false);
+    assert.equal(report.metadata.cveLite?.status, 'partial');
+    assert.equal(report.metadata.osv?.source, 'osv');
+    assert.deepEqual(report.findings.map((f) => f.evidence), ['CVE-2020-8203']);
+    assert.equal(report.riskScore, 12);
+    assert.equal(report.recommendation, 'INSTALL');
+
+    const withUnmatched = await vet(true);
+    const notices = withUnmatched.findings.filter((f) => f.message.includes('non-malware OSV advisories'));
+    assert.deepEqual(new Set(notices.map((f) => f.evidence)), new Set([
+      'lodash@4.17.15 (GHSA-retained)', 'minimist@0.0.8 (GHSA-overlap)',
+    ]));
+  });
+
+  it('falls back to separately labeled malware findings when no other malware check ran', async () => {
+    const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const analyzer = new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('lodash', 'direct', [
+        advisory('GHSA-mal', 'critical', ['MAL-2026-1']), advisory('GHSA-low', 'low'),
+      ], 'Remove lodash.'),
+    ]));
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(report.findings.filter((f) => f.source === 'cve-lite').map((f) => [f.severity, f.evidence]), [
+      ['CRITICAL', 'MAL-2026-1'], ['INFO', 'GHSA-low'],
+    ]);
+    assert.equal(report.recommendation, 'BLOCK');
+    const online = await new VettrEngine({ ...config, osvOffline: false, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+      osvClient: { queryBatch: async (queries) => queries.map(() => []) },
+    }).vetSkill(skillDir, tools);
+    assert.equal(online.metadata.osv?.source, 'osv');
+    assert.ok(online.findings.some((f) => f.source === 'cve-lite' && f.evidence === 'MAL-2026-1'));
+  });
+
+  it('does not stage a shadowed npm lockfile and rejects ignoring supported lockfiles', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-shrinkwrap');
+    await fs.mkdir(skillDir);
+    await fs.writeFile(dbFile(), 'test snapshot');
+    await fs.writeFile(path.join(skillDir, 'package-lock.json'), '{"lockfileVersion":3,"packages":{}}');
+    await fs.writeFile(path.join(skillDir, 'npm-shrinkwrap.json'), '{"lockfileVersion":3,"packages":{}}');
+    await fs.writeFile(path.join(skillDir, 'yarn.lock'), '# not used');
+    await fs.writeFile(path.join(skillDir, '.vettrignore'), 'npm-shrinkwrap.json\npnpm-lock.yaml\nyarn.lock\nbun.lock');
+    const analyzer = new CveLiteAnalyzer(async (dir) => {
+      assert.deepEqual((await fs.readdir(dir)).sort(), ['npm-shrinkwrap.json', 'yarn.lock']);
+      return scanReport('npm-shrinkwrap', []);
+    });
+    const report = await new VettrEngine({
+      ...config, cveLiteDbPath: dbFile(), trustVettrignore: true,
+    }, { cveLiteAnalyzer: analyzer }).vetSkill(skillDir, tools);
+    assert.equal(report.metadata.cveLite?.status, 'completed');
+    for (const lockfile of ['npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock']) {
+      assert.ok(report.findings.some((f) => f.message.includes(`would exclude ${lockfile}`)));
+    }
+  });
+
+  it('stages only project-relative workspace patterns', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-workspace-boundary');
+    await fs.mkdir(skillDir);
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const packages = ['packages/*', '!packages/private', '../outside', '..\\outside', '/absolute', 'C:\\absolute', '! ../outside'];
+    await fs.writeFile(path.join(skillDir, 'package.json'), JSON.stringify({ workspaces: { packages } }));
+    const analyzer = new CveLiteAnalyzer(async (dir) => {
+      const staged = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf8'));
+      assert.deepEqual(staged.workspaces.packages, ['packages/*', '!packages/private']);
+      return scanReport('package-json', []);
+    });
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.equal(report.metadata.cveLite?.status, 'completed');
+  });
+
+  it('scores a locked workspace vulnerability once and keeps unmatched manifest hits', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-shared-lock');
+    const member = path.join(skillDir, 'packages', 'member');
+    const independent = path.join(skillDir, 'examples', 'independent');
+    await fs.mkdir(member, { recursive: true });
+    await fs.mkdir(independent, { recursive: true });
+    await fs.writeFile(dbFile(), 'test snapshot');
+    await fs.writeFile(path.join(skillDir, 'package.json'), '{"workspaces":["packages/*"]}');
+    await fs.writeFile(path.join(skillDir, 'package-lock.json'), JSON.stringify({
+      lockfileVersion: 3,
+      packages: { '': { workspaces: ['packages/*'] }, 'packages/member': { dependencies: { pinned: '1.0.0' } },
+        'node_modules/pinned': { version: '1.0.0' } },
+    }));
+    await fs.writeFile(path.join(member, 'package.json'), '{"dependencies":{"pinned":"1.0.0","other":"1.0.0"}}');
+    await fs.writeFile(path.join(independent, 'package.json'), '{"dependencies":{"pinned":"1.0.0"}}');
+    const hit = finding('pinned', 'direct', [advisory('GHSA-one', 'medium')], 'Upgrade pinned.');
+    const analyzer = new CveLiteAnalyzer(async (dir) => {
+      if ((await fs.readdir(dir)).includes('package-lock.json')) return scanReport('package-lock', [hit]);
+      const staged = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf8'));
+      return scanReport('package-json', staged.dependencies.other
+        ? [hit, finding('other', 'direct', [advisory('GHSA-two', 'low')], 'Upgrade other.')]
+        : [hit]);
+    });
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(report.findings.filter((f) => f.source === 'cve-lite').map(({ file, evidence }) => [file, evidence]).sort(), [
+      [path.join(independent, 'package.json'), 'GHSA-one'],
+      [path.join(skillDir, 'package-lock.json'), 'GHSA-one'],
+      [path.join(member, 'package.json'), 'GHSA-two'],
+    ]);
+    assert.equal(report.riskScore, 26);
+  });
+
+  it('scans exact manifest aliases as registry packages without dropping colliding versions', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-exact-aliases');
+    await fs.mkdir(skillDir);
+    await fs.writeFile(dbFile(), 'test snapshot');
+    await fs.writeFile(path.join(skillDir, 'package.json'), JSON.stringify({
+      dependencies: { alias: 'npm:@scope/real@1.0.0', secondAlias: 'npm:@scope/real@1.0.0', shadowed: 'npm:@scope/real@9.0.0' },
+      optionalDependencies: { shadowed: 'npm:@scope/real@2.0.0' },
+      devDependencies: { range: 'npm:@scope/real@^3.0.0' },
+    }));
+    const versions: string[] = [];
+    const analyzer = new CveLiteAnalyzer(async (dir) => {
+      const staged = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf8'));
+      const version = staged.dependencies?.['@scope/real'];
+      if (!version) {
+        assert.deepEqual(staged.dependencies, {});
+        assert.deepEqual(staged.optionalDependencies, {});
+        assert.equal(staged.devDependencies.range, 'npm:@scope/real@^3.0.0');
+        return scanReport('package-json', [], { skippedDependencies: ['devDependencies:range@npm:@scope/real@^3.0.0'] });
+      }
+      versions.push(version);
+      return scanReport('package-json', [
+        { ...finding('@scope/real', 'direct', [advisory('GHSA-alias', 'medium')], 'Upgrade registry target.', version),
+          firstFixedVersion: version === '1.0.0' ? '4.0.0' : null,
+          recommendedAction: version === '1.0.0' ? 'Upgrade registry target.' : 'Replace this dependency; no fix is known.' },
+      ]);
+    });
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(versions, ['1.0.0', '2.0.0']);
+    assert.equal(report.metadata.cveLite?.status, 'partial');
+    const hits = report.findings.filter((f) => f.source === 'cve-lite');
+    assert.deepEqual(hits.map((f) => f.message), [
+      'CVE Lite vulnerability (direct): alias@npm:@scope/real@1.0.0',
+      'CVE Lite vulnerability (direct): secondAlias@npm:@scope/real@1.0.0',
+      'CVE Lite vulnerability (direct): shadowed@npm:@scope/real@2.0.0',
+    ]);
+    assert.match(hits[0]?.remediation ?? '', /"alias" alias to npm:@scope\/real@4\.0\.0/);
+    assert.match(hits[1]?.remediation ?? '', /"secondAlias" alias/);
+    assert.match(hits[2]?.remediation ?? '', /"shadowed" npm alias.*Replace this dependency/);
+  });
+
+  it('keeps both regular and alias lockfile findings for the same registry release', async () => {
+    const skillDir = path.join(tempFixturesDir, 'cve-lock-aliases');
+    await fs.mkdir(skillDir);
+    await fs.writeFile(dbFile(), 'test snapshot');
+    await fs.writeFile(path.join(skillDir, 'package-lock.json'), JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: { real: '1.0.0', alias: 'npm:real@1.0.0' } },
+        'node_modules/real': { version: '1.0.0' },
+        'node_modules/alias': { name: 'real', version: '1.0.0' },
+      },
+    }));
+    const vulns = [advisory('GHSA-alias', 'medium')];
+    const analyzer = new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('real', 'direct', vulns, 'Upgrade real.'),
+      { ...finding('alias', 'direct', vulns, 'Update alias.'), registryPackage: 'real' },
+    ]));
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(report.findings.filter((f) => f.source === 'cve-lite').map((f) => f.message), [
+      'CVE Lite vulnerability (direct): real@1.0.0',
+      'CVE Lite vulnerability (direct): alias@1.0.0',
+    ]);
+  });
+
+  it('keeps CLI findings when the lockfile cannot provide workspace metadata', async () => {
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const scan = await new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('pinned', 'direct', [advisory('GHSA-one', 'medium')], 'Upgrade pinned.'),
+    ])).analyze(new Map([['/skill/package-lock.json', 'not JSON']]), dbFile());
+    assert.equal(scan.info.status, 'completed');
+    assert.equal(scan.findings.length, 1);
+  });
+
+  it('distinguishes missing executables and relative database paths', async () => {
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const inputs = new Map([['/skill/package.json', '{}']]);
+    let launches = 0;
+    const analyzer = new CveLiteAnalyzer(async () => {
+      launches++;
+      throw new Error('test missing scanner', { cause: { code: 'ENOENT' } });
+    });
+    const missing = await analyzer.analyze(inputs, dbFile());
+    assert.equal(missing.info.status, 'unavailable');
+    assert.match(missing.info.reason ?? '', /executable not found/);
+    const relative = await analyzer.analyze(inputs, 'relative.db');
+    assert.equal(relative.info.status, 'error');
+    assert.match(relative.info.reason ?? '', /path must be absolute/);
+    const unsupported = await analyzer.analyze(inputs, path.join(tempFixturesDir, 'snapshot[1].db'));
+    assert.equal(unsupported.info.status, 'error');
+    assert.match(unsupported.info.reason ?? '', /characters not allowed/);
+    assert.equal(launches, 1);
+  });
+
+  it('keeps an explicit deadline reason if time expires between alias scans', async (t) => {
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const now = Date.now();
+    const clock = t.mock.method(Date, 'now', () => now);
+    const analyzer = new CveLiteAnalyzer(async () => {
+      clock.mock.mockImplementation(() => now + 60_001);
+      return scanReport('package-json', []);
+    });
+    const scan = await analyzer.analyze(new Map([
+      ['/skill/package.json', '{"dependencies":{"helper":"npm:real@1.0.0"}}'],
+    ]), dbFile());
+    assert.equal(scan.info.status, 'error');
+    assert.equal(scan.info.reason, 'CVE Lite scan time limit reached');
+  });
+
+  it('reports a CLI version change and discards results if the advisory database changes', async () => {
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const inputs = new Map([['/skill/package.json', '{}'], ['/skill/child/package.json', '{}']]);
+    let launches = 0;
+    const differentVersions = new CveLiteAnalyzer(async () =>
+      scanReport('package-json', [], { cliVersion: `1.49.${launches++}` }));
+    const partial = await differentVersions.analyze(inputs, dbFile());
+    assert.equal(partial.info.status, 'partial');
+    assert.equal(partial.info.reason, 'CVE Lite version changed');
+
+    const changingDb = new CveLiteAnalyzer(async () => {
+      await fs.appendFile(dbFile(), ' changed');
+      return scanReport('package-json', [finding('pinned', 'direct', [advisory('GHSA-one', 'critical')], 'Upgrade pinned.')]);
+    });
+    const discarded = await changingDb.analyze(inputs, dbFile());
+    assert.equal(discarded.info.status, 'error');
+    assert.equal(discarded.info.reason, 'CVE Lite advisory DB changed during the scan');
+    assert.equal(discarded.info.advisoryDbSha256, undefined);
+    assert.deepEqual(discarded.findings, []);
+  });
+
+  it('blocks on a critical vulnerability without a malware finding', async () => {
+    const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const analyzer = new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('lodash', 'direct', [advisory('GHSA-critical', 'critical')], 'Upgrade lodash.'),
+    ]));
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(report.findings.filter((f) => f.severity === 'CRITICAL').map((f) => f.evidence), ['GHSA-critical']);
+    assert.equal(report.recommendation, 'BLOCK');
+  });
+});
+
 describe('VettrEngine with the OpenSSF malicious-packages index', () => {
   it('reports the dataset as disabled when no path is configured', async () => {
     const report = await new VettrEngine(config).vetSkill(path.join(tempFixturesDir, 'safe-skill'), tools);
@@ -408,7 +833,7 @@ describe('VettrEngine with the OpenSSF malicious-packages index', () => {
     assert.ok(!report.findings.some((f) => f.message.includes('OpenSSF')));
   });
 
-  it('marks an index with a malformed entry invalid and still applies the built-in list', async () => {
+  it('marks an index with a malformed entry invalid and still applies explicit blocks', async () => {
     const skillDir = path.join(tempFixturesDir, 'bad-entry-skill');
     await copyDir(path.join(tempFixturesDir, 'safe-skill'), skillDir);
     await fs.writeFile(
@@ -424,7 +849,9 @@ describe('VettrEngine with the OpenSSF malicious-packages index', () => {
       advisoryCount: 1,
       packages: { 'evil-pkg': { ids: null, all: true } },
     }));
-    const report = await new VettrEngine({ ...config, maliciousPackagesDbPath: dbPath }).vetSkill(skillDir, tools);
+    const report = await new VettrEngine({
+      ...config, maliciousPackagesDbPath: dbPath, blockedPackages: ['event-stream'],
+    }).vetSkill(skillDir, tools);
     assert.equal(report.metadata.maliciousPackagesDb?.status, 'invalid');
     assert.ok(!report.findings.some((f) => f.message === 'Malformed package.json'));
     assert.ok(report.findings.some((f) => f.message === 'Blocked dependency: event-stream' && f.severity === 'CRITICAL'));

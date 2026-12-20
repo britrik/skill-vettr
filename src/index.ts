@@ -295,6 +295,9 @@ export default class SkillVettr implements OpenClawSkill {
       `│  Total Lines:         ${report.metadata.totalLines}`,
       `│  Checksum (SHA-256):  ${report.metadata.checksumSha256 ? report.metadata.checksumSha256.substring(0, 16) + '...' : 'N/A'}`,
       `│  Malicious-pkg DB:    ${this.formatMaliciousDb(report.metadata.maliciousPackagesDb)}`,
+      ...(report.metadata.cveLite ? [
+        `│  CVE Lite:            ${this.formatCveLite(report.metadata.cveLite)}`,
+      ] : []),
       ...(report.metadata.semgrep ? [
         `│  Semgrep OSS:         ${this.formatSemgrep(report.metadata.semgrep)}`,
       ] : []),
@@ -341,6 +344,7 @@ export default class SkillVettr implements OpenClawSkill {
             lines.push(`│      Ref: ${f.cwe}`);
           }
           lines.push(`│      Evidence: ${f.evidence}`);
+          if (f.remediation) lines.push(`│      Remediation: ${f.remediation}`);
         }
 
         if (findings.length > 5) {
@@ -381,6 +385,13 @@ export default class SkillVettr implements OpenClawSkill {
       default:
         return 'disabled';
     }
+  }
+
+  private formatCveLite(info: NonNullable<VettingReport['metadata']['cveLite']>): string {
+    const version = info.cliVersion ? ` v${info.cliVersion}` : '';
+    const db = info.advisoryDbSha256 ? `, DB SHA-256 ${info.advisoryDbSha256}` : '';
+    const reason = info.reason ? ` — ${info.reason}` : '';
+    return `${info.status}${version} (${info.projectsScanned}/${info.projectsTotal} projects${db})${reason}`;
   }
 
   private formatSemgrep(info: NonNullable<VettingReport['metadata']['semgrep']>): string {

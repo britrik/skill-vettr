@@ -31,13 +31,6 @@ interface PackageLock {
   dependencies?: Record<string, LockfileEntry> | null;
 }
 
-// Only packages involved in real, documented supply-chain attacks. Kept alongside the
-// OpenSSF dataset so these are flagged even before the dataset has been synced.
-export const KNOWN_MALICIOUS_PACKAGES: ReadonlySet<string> = new Set([
-  'event-stream',    // 2018: injected flatmap-stream to steal Bitcoin
-  'flatmap-stream',  // Payload delivered via event-stream
-]);
-
 const SUSPICIOUS_PREFIXES = ['@free-', '@hack-', '@crack-', '@keygen-'];
 
 export class DependencyAnalyzer {
@@ -70,11 +63,7 @@ export class DependencyAnalyzer {
       }
     }
 
-    // Merge user-configured blocked packages with known malicious ones
-    const blockedPackages = new Set([
-      ...KNOWN_MALICIOUS_PACKAGES,
-      ...(config.blockedPackages ?? []),
-    ]);
+    const blockedPackages = new Set(config.blockedPackages);
 
     for (const [name, specs] of specsByName) {
       const external = specs.find(
@@ -88,7 +77,7 @@ export class DependencyAnalyzer {
       );
       const local = specs.find((v) => v.startsWith('file:'));
 
-      // Known malicious or user-blocked packages
+      // User-blocked packages
       if (blockedPackages.has(name)) {
         findings.push({
           id: generateFindingId(),
@@ -239,8 +228,7 @@ export class DependencyAnalyzer {
 
   /**
    * Turn an OSV check result into findings. MAL-* advisories are CRITICAL. Other advisories
-   * (CVE/GHSA) are not malware and are reported as INFO only. When the check fell back to the
-   * built-in list, packages on that list are flagged CRITICAL.
+   * (CVE/GHSA) are not malware and are reported as INFO only.
    */
   osvFindings(result: OsvCheckResult, file: string): Finding[] {
     const findings: Finding[] = [];
@@ -268,17 +256,6 @@ export class DependencyAnalyzer {
           evidence: truncateEvidence(`${evidence} (${hit.otherIds.slice(0, 3).join(', ')})`, 100),
         });
       }
-    }
-    for (const q of result.fallbackHits) {
-      findings.push({
-        id: generateFindingId(),
-        severity: 'CRITICAL',
-        category: 'DEPENDENCY_RISK',
-        message: `Blocked dependency: ${q.name}`,
-        file,
-        evidence: `${q.name}@${q.version}`,
-        cwe: 'CWE-829',
-      });
     }
     return findings;
   }

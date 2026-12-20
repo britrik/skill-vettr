@@ -29,6 +29,7 @@ export interface SkillMetadata {
   /** Which OpenSSF malicious-packages dataset the scan used, so results can be reproduced. */
   maliciousPackagesDb?: MaliciousPackagesDbInfo;
   osv?: OsvScanInfo;
+  cveLite?: CveLiteScanInfo;
   semgrep?: SemgrepScanInfo;
 }
 
@@ -39,9 +40,18 @@ export interface SemgrepScanInfo {
 }
 
 export interface OsvScanInfo {
-  /** 'offline' means the built-in fallback list was used instead of OSV.dev. */
+  /** 'offline' means OSV.dev was skipped or unavailable. */
   source: 'osv' | 'offline';
   queried: number;
+  reason?: string;
+}
+
+export interface CveLiteScanInfo {
+  status: 'no-targets' | 'unavailable' | 'error' | 'partial' | 'completed';
+  projectsScanned: number;
+  projectsTotal: number;
+  cliVersion?: string;
+  advisoryDbSha256?: string;
   reason?: string;
 }
 
@@ -71,7 +81,8 @@ export interface Finding {
   line?: number;
   evidence: string;
   cwe?: string;
-  source?: 'semgrep';
+  source?: 'semgrep' | 'cve-lite';
+  remediation?: string;
 }
 
 export type FindingCategory =
@@ -102,8 +113,10 @@ export interface VettingConfig {
    * /skill:vet-sync. Unset disables the check.
    */
   maliciousPackagesDbPath?: string;
-  /** Skip OSV.dev lookups and use only the built-in malicious package list. Also set by SKILL_VETTR_OFFLINE=1. */
+  /** Skip OSV.dev lookups. Also set by SKILL_VETTR_OFFLINE=1. The offline CVE Lite scan is independent. */
   osvOffline?: boolean;
+  /** Absolute path to the locally synced CVE Lite advisory database. Unset disables CVE Lite. */
+  cveLiteDbPath?: string;
   /** Sync the dataset before vetting when it is missing or older than maliciousPackagesRefreshHours. */
   maliciousPackagesAutoSync?: boolean;
   /** Index age that triggers an automatic sync. Falls back to maliciousPatternsRefreshHours. */
