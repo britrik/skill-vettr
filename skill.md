@@ -40,15 +40,16 @@ This installs all Node.js dependencies, including tree-sitter `.wasm` grammar fi
 
 ## External Binaries
 
-The `vet-url` and `vet-clawhub` commands invoke external binaries via `execSafe` (which uses `execFile` — no shell is spawned). Only the following commands are permitted:
+Vetting invokes external binaries via `execSafe` (which uses `execFile` — no shell is spawned). The following binaries are used for fetching and dependency scanning:
 
 | Binary | Used By | Purpose |
 |--------|---------|---------|
 | `git` | `vet-url` | Clone `.git` URLs (hooks disabled, redirects off, connection pinned to the validated public address, user and system git config ignored) |
 | `tar` | `vet-url` | Extract downloaded archives |
 | `clawhub` | `vet-clawhub` | Fetch skills from ClawHub registry |
+| `cve-lite` | any vetting command with `cveLiteDbPath` set | Scan dependency files against a local advisory database |
 
-The `/skill:vet` command (local path vetting) requires only `node` and no external binaries.
+Local path vetting does not require a fetch binary. CVE Lite is optional and must be installed separately when enabled.
 
 ## Permissions
 
@@ -56,10 +57,12 @@ The `/skill:vet` command (local path vetting) requires only `node` and no extern
 |------------|---------|-------|
 | Read files | all commands | The skill directory being vetted (allowed roots only) |
 | Write files | `vet-url`, `vet-clawhub` | A fresh temp directory, deleted after the scan |
+| Write files | CVE Lite scan | Dependency inputs in a fresh temp directory, deleted after the scan |
 | Write files | `vet-sync` | `~/.openclaw/skill-vettr/malicious-packages-npm.json` (mode 0600) and a temp directory deleted after the sync |
 | Network | `vet-url`, `vet-clawhub` | HTTPS to public hosts only; none for `/skill:vet` |
 | Network | `vet-sync` | HTTPS to `codeload.github.com`, following up to 5 redirects to public HTTPS hosts (also before vetting when `maliciousPackagesAutoSync` is on) |
 | Subprocesses | `vet-url`, `vet-clawhub` | `git`, `tar`, `clawhub` via `execFile` (no shell) |
+| Subprocesses | CVE Lite scan | `cve-lite` via `execFile` (no shell); the scan uses the local advisory database |
 
 The skill never reads credentials; credential paths such as `~/.ssh` appear in its source only as detection patterns.
 
@@ -86,7 +89,8 @@ The skill never reads credentials; credential paths such as `~/.ssh` appear in i
 | Tainted sinks | ts-morph | Command/hook handler arguments or process.argv reaching exec/spawn (CRITICAL), fs writes or fetch/http (WARNING), with the flow as evidence |
 | Unresolved imports | ts-morph | Relative imports to missing files, bare imports not declared in package.json |
 | Malicious deps | OpenSSF dataset | npm `MAL-` advisories matched against package.json ranges and lockfile versions |
-| Risky deps | Config | Built-in and blocked packages, lifecycle scripts, git/http deps |
+| Risky deps | Config | Explicitly blocked packages, lifecycle scripts, git/http deps |
+| Vulnerable deps | CVE Lite (opt-in) | CVE/GHSA advisories from a local snapshot, with direct/transitive relationships and remediation |
 | Typosquatting | Levenshtein | Skill names within edit distance 2 of targets |
 | Dangerous permissions | Config | shell:exec, credentials:read in SKILL.md |
 
@@ -103,7 +107,7 @@ The skill never reads credentials; credential paths such as `~/.ssh` appear in i
 - **Comment scanning** — Prompt injection detection scans string literals, not comments
 - **Filesystem scope** — `vet-url` downloads and extracts remote archives into a temp directory; `vet` accepts paths under `os.tmpdir()`, `~/.openclaw`, and `~/Downloads` by default. Set `allowCwd: true` in config to also permit `process.cwd()` (see Configuration below)
 - **Network scope** — `vet-url` only connects to hosts whose DNS answers are all public unicast addresses; loopback, private, link-local and cloud-metadata ranges are refused, every redirect is re-validated, and the connection is pinned to the checked address. Git clones run with redirects disabled and HTTPS as the only allowed protocol
-- **External binary trust** — `vet-url` and `vet-clawhub` invoke `git`, `tar`, and `clawhub` via `execFile`. These binaries must be trusted and present on `PATH`
+- **External binary trust** — Fetch tools and the optional `cve-lite` scanner must be trusted and present on `PATH`
 
 For high-security environments, combine with sandboxing, network isolation, and manual source review. Run inside a disposable container when vetting untrusted URLs.
 
