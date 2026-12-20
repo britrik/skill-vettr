@@ -550,7 +550,8 @@ describe('VettrEngine with CVE Lite', () => {
       versions.push(version);
       return scanReport('package-json', [
         { ...finding('@scope/real', 'direct', [advisory('GHSA-alias', 'medium')], 'Upgrade registry target.', version),
-          firstFixedVersion: '4.0.0' },
+          firstFixedVersion: version === '1.0.0' ? '4.0.0' : null,
+          recommendedAction: version === '1.0.0' ? 'Upgrade registry target.' : 'Replace this dependency; no fix is known.' },
       ]);
     });
     const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
@@ -566,6 +567,7 @@ describe('VettrEngine with CVE Lite', () => {
     ]);
     assert.match(hits[0]?.remediation ?? '', /"alias" alias to npm:@scope\/real@4\.0\.0/);
     assert.match(hits[1]?.remediation ?? '', /"secondAlias" alias/);
+    assert.match(hits[2]?.remediation ?? '', /"shadowed" npm alias.*Replace this dependency/);
   });
 
   it('keeps both regular and alias lockfile findings for the same registry release', async () => {
