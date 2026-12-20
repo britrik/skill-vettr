@@ -252,7 +252,10 @@ export class VettrEngine {
       }
     }
     const { result: osvResult, info: osvInfo } = await this.checkOsv([...osvQueriesByFile.values()].flat());
-    const cveLite = cveLiteDbPath ? await this.cveLiteAnalyzer.analyze(cveLiteInputs, cveLiteDbPath) : undefined;
+    const malwareCovered = !!maliciousDb || (osvInfo.source === 'osv' && osvInfo.queried > 0);
+    const cveLite = cveLiteDbPath ? await this.cveLiteAnalyzer.analyze(cveLiteInputs, cveLiteDbPath, {
+      includeMalware: !malwareCovered,
+    }) : undefined;
     const cveLiteStatus = cveLite?.info.status;
     this.addOsvFindings(osvResult, osvQueriesByFile, findings,
       cveLiteStatus === 'completed' || cveLiteStatus === 'partial');

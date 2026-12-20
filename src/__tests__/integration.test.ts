@@ -472,6 +472,23 @@ describe('VettrEngine with CVE Lite', () => {
     assert.ok(report.findings.some((f) => f.severity === 'INFO' && f.evidence.includes('GHSA-retained')));
   });
 
+  it('falls back to separately labeled malware findings when no other malware check ran', async () => {
+    const skillDir = path.join(tempFixturesDir, 'vulnerable-lockfile');
+    await fs.writeFile(dbFile(), 'test snapshot');
+    const analyzer = new CveLiteAnalyzer(async () => scanReport('package-lock', [
+      finding('lodash', 'direct', [
+        advisory('GHSA-mal', 'critical', ['MAL-2026-1']), advisory('GHSA-low', 'low'),
+      ], 'Remove lodash.'),
+    ]));
+    const report = await new VettrEngine({ ...config, cveLiteDbPath: dbFile() }, {
+      cveLiteAnalyzer: analyzer,
+    }).vetSkill(skillDir, tools);
+    assert.deepEqual(report.findings.filter((f) => f.source === 'cve-lite').map((f) => [f.severity, f.evidence]), [
+      ['CRITICAL', 'MAL-2026-1'], ['INFO', 'GHSA-low'],
+    ]);
+    assert.equal(report.recommendation, 'BLOCK');
+  });
+
   it('does not stage shadowed or ignored lockfiles', async () => {
     const skillDir = path.join(tempFixturesDir, 'cve-shrinkwrap');
     await fs.mkdir(skillDir);
