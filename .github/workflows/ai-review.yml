@@ -46,7 +46,7 @@ jobs:
               print('No reviewable diff - skipping AI review.'); sys.exit(0)
           key = os.environ.get('GLM_API_KEY', '').strip()
           if not key:
-              print('GLM_API_KEY secret not set - skipping AI review.'); sys.exit(0)
+              print('::warning title=AI review::GLM_API_KEY is not set, so no review was made.'); sys.exit(0)
           MAX_DIFF = 120000
           prompt = (
               "You are reviewing a PR. Focus on:\n"
