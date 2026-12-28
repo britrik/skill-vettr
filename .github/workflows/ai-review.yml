@@ -29,7 +29,7 @@ jobs:
           git diff origin/${{ github.base_ref }}...HEAD \
             -- '*.ts' '*.tsx' '*.js' '*.css' '*.json' '*.yml' '*.yaml' '*.md' \
             ':!package-lock.json' ':!dist/**' ':!*.min.js' \
-            | head -c 40000 > pr.diff
+            > pr.diff
 
       - name: Post AI review
         env:
@@ -41,12 +41,13 @@ jobs:
           set -uo pipefail
           python3 - <<'PY'
           import json, os, subprocess, sys, urllib.request
-          diff = open('pr.diff').read().strip() if os.path.exists('pr.diff') else ''
+          diff = open('pr.diff', encoding='utf-8', errors='replace').read().strip() if os.path.exists('pr.diff') else ''
           if not diff:
               print('No reviewable diff - skipping AI review.'); sys.exit(0)
           key = os.environ.get('GLM_API_KEY', '').strip()
           if not key:
-              print('GLM_API_KEY secret not set - skipping AI review.'); sys.exit(0)
+              print('::warning title=AI review::GLM_API_KEY is not set, so no review was made.'); sys.exit(0)
+          MAX_DIFF = 120000
           prompt = (
               "You are reviewing a PR. Focus on:\n"
               "1. PRIVACY - Does any code send user content to an external URL?\n"
@@ -55,25 +56,32 @@ jobs:
               "4. TESTS - New logic without tests?\n"
               "5. NOTES - Anything else worth mentioning\n\n"
               "Ignore: whitespace, style, lock files, generated files.\n\n"
-              f"PR: {os.environ['PR_TITLE']}\n\n```diff\n{diff[:36000]}\n```\n\n"
+              f"PR: {os.environ['PR_TITLE']}\n\n```diff\n{diff[:MAX_DIFF]}\n```\n\n"
               "Reply in exactly this format:\n"
               "## AI Review\n### Summary\n[1-2 sentences]\n"
               "### Findings\n[Bullet list. Omit if nothing to flag.]\n"
               "### Verdict\n[Exactly one of: Looks good | Minor issues, author's call | Needs changes]"
           )
           import urllib.request as u
+          # glm-5-turbo is answered by glm-5.3-flash, which always thinks before it writes. At the
+          # default effort it spent the whole token limit thinking and returned no review.
           req = u.Request('https://api.z.ai/api/coding/paas/v4/chat/completions',
-              data=json.dumps({'model': 'glm-5-turbo', 'messages': [{'role': 'user', 'content': prompt}],
-                               'max_tokens': 4096, 'temperature': 0.2}).encode(),
+              data=json.dumps({'model': 'glm-5.3-flash', 'messages': [{'role': 'user', 'content': prompt}],
+                               'thinking': {'type': 'enabled'}, 'reasoning_effort': 'low',
+                               'max_tokens': 16384, 'temperature': 0.2}).encode(),
               headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'})
           try:
-              with u.urlopen(req, timeout=180) as resp:
+              with u.urlopen(req, timeout=300) as resp:
                   data = json.loads(resp.read())
           except Exception as e:
-              print(f'GLM API error: {e}'); sys.exit(0)
+              print(f'::warning title=AI review::No review was made: GLM API error ({type(e).__name__}: {e}).'); sys.exit(0)
           choices = data.get('choices') or []
           review = (((choices[0].get('message') or {}).get('content')) or '').strip() if choices else ''
+          finish = choices[0].get('finish_reason') if choices else None
+          print(f"model={data.get('model')} finish={finish} usage={json.dumps(data.get('usage'))}")
           if not review:
-              print('GLM returned empty content - skipping comment.'); sys.exit(0)
+              print(f'::warning title=AI review::No review was made: the model returned no text (finish: {finish}).'); sys.exit(0)
+          if len(diff) > MAX_DIFF: review += f'\n\n_Note: only the first {MAX_DIFF:,} of {len(diff):,} characters of the diff were reviewed._'
+          if finish == 'length': review += '\n\n_Note: this review was cut off at the length limit._'
           subprocess.run(['gh', 'pr', 'comment', os.environ['PR_NUMBER'], '--body', review], check=True, timeout=60)
           PY
